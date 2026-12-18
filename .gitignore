@@ -31,7 +31,7 @@ migrate_working_dir/
 .pub/
 /build/
 /coverage/
-pubspec.lock
+# pubspec.lock is committed for reproducible CI builds
 
 # Symbolication related
 app.*.symbols
