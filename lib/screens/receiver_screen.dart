@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:path_provider/path_provider.dart';
@@ -12,9 +13,11 @@ import '../firebase_service.dart';
 import '../services/app_feedback.dart';
 import '../services/foreground_service.dart';
 import '../services/history_service.dart';
+import '../services/transfer_log.dart';
 import '../signaling.dart';
 import '../peer.dart';
 import '../transfer.dart';
+import '../widgets/log_viewer.dart';
 
 enum ReceiverState {
   scan,
@@ -24,6 +27,7 @@ enum ReceiverState {
   waitingManifest,
   confirm,
   receiving,
+  verifying,
   finalizing,
   done,
   error,
@@ -53,10 +57,14 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
   String _error = '';
   List<ReceivedFile> _receivedFiles = [];
   bool _sessionEnded = false;
+  final _log = TransferLog();
+  int _verifyFileIndex = 0;
+  int _verifyFileTotal = 0;
 
   PeerManager? _peer;
   FileReceiver? _receiver;
   DerivedKeys? _keys;
+  final _scannerController = MobileScannerController();
 
   // Stored for use in callbacks
   EcdhKeyPairWrapper? _keyPair;
@@ -77,6 +85,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
 
   @override
   void dispose() {
+    _scannerController.dispose();
     _peer?.close();
     WakelockPlus.disable();
     super.dispose();
@@ -104,12 +113,36 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
     }
   }
 
+  Future<void> _pickQRFromGallery() async {
+    final picker = ImagePicker();
+    final image = await picker.pickImage(source: ImageSource.gallery);
+    if (image == null) return;
+
+    final result = await _scannerController.analyzeImage(image.path);
+    if (result == null || !result.barcodes.isNotEmpty) {
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: 'No QR code found in the selected image.',
+          type: FeedbackType.error,
+        );
+      }
+      return;
+    }
+    final raw = result.barcodes.first.rawValue;
+    if (raw != null) {
+      _onQRScanned(raw);
+    }
+  }
+
   void _onDataChannelOpen() {
     if (!mounted) return;
+    _log.info('Data channel opened');
     setState(() => _state = ReceiverState.handshake);
   }
 
   void _onDataChannelClose() {
+    _log.warn('Data channel closed (state: $_state)');
     if (!mounted) return;
     final shouldReportFailure =
         _state != ReceiverState.done &&
@@ -149,6 +182,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
     // During handshake: receive sender's public key + HMAC
     if (_keys == null) {
       try {
+        _log.info('Received handshake from sender');
         final msg = decodeHandshakeMessage(data);
         final valid = await verifyHandshakeHMAC(
           _secretBytes!,
@@ -158,6 +192,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
           msg.hmac,
         );
         if (!valid) {
+          _log.error('HMAC verification failed — possible MITM');
           setState(() {
             _state = ReceiverState.error;
             _error =
@@ -188,6 +223,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         );
         _peer?.send(reply);
 
+        _log.info('Keys derived, code: ${derived.verificationCode}');
         setState(() {
           _verificationCode = derived.verificationCode;
           _state = ReceiverState.waitingManifest;
@@ -197,6 +233,10 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         final transport = _PeerTransport(_peer!);
         _receiver = FileReceiver(transport: transport, keys: derived);
         _receiver!.onManifestCb = (manifest) {
+          _log.info('Manifest received: ${manifest.length} file(s)');
+          for (final f in manifest) {
+            _log.info('  ${f.name} (${formatBytes(f.size)})');
+          }
           if (mounted) {
             setState(() {
               _manifest = manifest;
@@ -210,6 +250,25 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
             TransferForegroundService.update(
               body:
                   'Receiving ${p.fileName} \u00b7 ${(p.totalBytesTransferred / p.totalBytes * 100).toInt()}%',
+            );
+          }
+        };
+        _receiver!.onVerifyProgressCb = (fileIndex, totalFiles) {
+          if (mounted) {
+            if (fileIndex < totalFiles) {
+              _log.info('Verifying ${_manifest![fileIndex].name}...');
+            } else {
+              _log.info('All files verified');
+            }
+            setState(() {
+              _state = ReceiverState.verifying;
+              _verifyFileIndex = fileIndex;
+              _verifyFileTotal = totalFiles;
+            });
+            TransferForegroundService.update(
+              body: fileIndex < totalFiles
+                  ? 'Verifying file ${fileIndex + 1}/$totalFiles...'
+                  : 'All files verified, saving...',
             );
           }
         };
@@ -228,6 +287,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
           if (mounted) setState(() => _state = ReceiverState.finalizing);
         };
         _receiver!.onVerifiedCb = (files) {
+          _log.info('Transfer verified — ${files.length} file(s) received');
           if (mounted) {
             setState(() {
               _receivedFiles = files;
@@ -243,14 +303,12 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         _receiver!.onErrorCb = (err) {
           WakelockPlus.disable();
           TransferForegroundService.stop();
-          debugPrint(err);
+          _log.error(err);
           if (mounted) {
             setState(() {
               _state = ReceiverState.error;
               _error = err;
             });
-            // Show only the first line in the toast; the full diagnostic
-            // is visible on the error screen and in logcat/console.
             final toastMsg = err.contains('\n') ? err.split('\n').first : err;
             AppFeedback.show(
               context,
@@ -262,6 +320,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         _receiver!.onCancelCb = () {
           WakelockPlus.disable();
           TransferForegroundService.stop();
+          _log.warn('Sender cancelled the transfer');
           if (mounted) {
             setState(() {
               if (_receivedFiles.isNotEmpty) {
@@ -290,6 +349,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
   }
 
   void _onConnectionFailed(String reason) {
+    _log.error('Connection failed: $reason');
     if (!mounted) return;
     setState(() {
       _state = ReceiverState.error;
@@ -299,6 +359,8 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
   }
 
   Future<void> _handleConnect() async {
+    _log.clear();
+    _log.info('Connecting to session $_sid');
     setState(() => _state = ReceiverState.connecting);
 
     try {
@@ -455,6 +517,24 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
             ),
           ],
         ),
+        actions: [
+          if (_state != ReceiverState.scan &&
+              _state != ReceiverState.readyToConnect)
+            ListenableBuilder(
+              listenable: _log,
+              builder: (ctx, _) => IconButton(
+                icon: Badge(
+                  isLabelVisible: _log.entries.any(
+                    (e) => e.level == LogLevel.error,
+                  ),
+                  smallSize: 8,
+                  child: const Icon(Icons.terminal_rounded, size: 20),
+                ),
+                tooltip: 'Transfer log',
+                onPressed: () => showTransferLog(context, _log),
+              ),
+            ),
+        ],
         backgroundColor: Theme.of(context).scaffoldBackgroundColor,
         scrolledUnderElevation: 0,
       ),
@@ -488,17 +568,14 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         return _buildConfirm();
       case ReceiverState.receiving:
         return _buildReceiving();
+      case ReceiverState.verifying:
+        return _buildVerifying();
       case ReceiverState.finalizing:
         return _buildFinalizing();
       case ReceiverState.done:
         return _buildDone();
       case ReceiverState.error:
-        return _buildResult(
-          icon: Icons.warning_rounded,
-          title: 'Transfer failed',
-          subtitle: _error,
-          isError: true,
-        );
+        return _buildErrorResult();
       case ReceiverState.expired:
         return _buildResult(
           icon: Icons.timer_off_outlined,
@@ -567,6 +644,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
           child: SizedBox(
             height: 300,
             child: MobileScanner(
+              controller: _scannerController,
               onDetect: (capture) {
                 final barcodes = capture.barcodes;
                 for (final barcode in barcodes) {
@@ -579,7 +657,13 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
             ),
           ),
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 16),
+        OutlinedButton.icon(
+          onPressed: _pickQRFromGallery,
+          icon: const Icon(Icons.photo_library_outlined, size: 18),
+          label: const Text('Pick QR from gallery'),
+        ),
+        const SizedBox(height: 12),
         Text(
           'Or open the shared link directly',
           style: TextStyle(
@@ -936,7 +1020,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
               child: Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 12,
-                  vertical: 10,
+                  vertical: 8,
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -944,20 +1028,20 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                     Row(
                       children: [
                         if (isCompleted)
-                          Icon(Icons.check_circle, size: 18, color: cs.primary)
+                          Icon(Icons.check_circle, size: 16, color: cs.primary)
                         else if (isCurrentFile)
                           Icon(
                             Icons.download_rounded,
-                            size: 18,
+                            size: 16,
                             color: cs.tertiary,
                           )
                         else
                           Icon(
                             Icons.circle_outlined,
-                            size: 18,
+                            size: 16,
                             color: cs.onSurface.withValues(alpha: 0.2),
                           ),
-                        const SizedBox(width: 10),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             file.name,
@@ -972,6 +1056,13 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                             color: cs.onSurface.withValues(alpha: 0.4),
                           ),
                         ),
+                        if (isCurrentFile) ...[
+                          const SizedBox(width: 8),
+                          Text(
+                            formatSpeed(p.speedBps),
+                            style: TextStyle(fontSize: 11, color: cs.tertiary),
+                          ),
+                        ],
                       ],
                     ),
                     if (isCurrentFile || isCompleted) ...[
@@ -984,6 +1075,121 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                         ),
                       ),
                     ],
+                  ],
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  Widget _buildVerifying() {
+    final cs = Theme.of(context).colorScheme;
+    final allDone = _verifyFileIndex >= _verifyFileTotal;
+    final pct = _verifyFileTotal > 0
+        ? _verifyFileIndex / _verifyFileTotal
+        : 0.0;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                allDone ? 'Saving files' : 'Verifying files',
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (!allDone)
+              Text(
+                '${_verifyFileIndex + 1} / $_verifyFileTotal',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: cs.primary,
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          allDone
+              ? 'All files verified, saving to device...'
+              : 'Checking file integrity...',
+          style: TextStyle(
+            fontSize: 13,
+            color: cs.onSurface.withValues(alpha: 0.55),
+          ),
+        ),
+        const SizedBox(height: 14),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(6),
+          child: LinearProgressIndicator(
+            value: allDone ? null : pct,
+            minHeight: 8,
+          ),
+        ),
+        const SizedBox(height: 16),
+        if (_manifest != null)
+          ...List.generate(_manifest!.length, (i) {
+            final file = _manifest![i];
+            final isVerified = i < _verifyFileIndex;
+            final isVerifying = i == _verifyFileIndex && !allDone;
+
+            return Card(
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    if (isVerified)
+                      Icon(Icons.verified_rounded, size: 16, color: cs.primary)
+                    else if (isVerifying)
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: cs.tertiary,
+                        ),
+                      )
+                    else
+                      Icon(
+                        Icons.circle_outlined,
+                        size: 16,
+                        color: cs.onSurface.withValues(alpha: 0.2),
+                      ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        file.name,
+                        style: const TextStyle(fontSize: 13),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Text(
+                      isVerified
+                          ? 'Verified'
+                          : isVerifying
+                              ? 'Verifying...'
+                              : formatBytes(file.size),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: isVerified
+                            ? cs.primary
+                            : isVerifying
+                                ? cs.tertiary
+                                : cs.onSurface.withValues(alpha: 0.4),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -1113,14 +1319,62 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
     );
   }
 
+  Widget _buildErrorResult() {
+    final cs = Theme.of(context).colorScheme;
+    // Show first line as the main message; full diagnostic is in the logs
+    final shortError = _error.contains('\n') ? _error.split('\n').first : _error;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 48),
+      child: Column(
+        children: [
+          Container(
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(
+              color: cs.error.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(22),
+            ),
+            child: Icon(Icons.warning_rounded, color: cs.error, size: 30),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'Transfer failed',
+            style: Theme.of(context).textTheme.titleLarge
+                ?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            shortError,
+            style: TextStyle(
+              fontSize: 14,
+              color: cs.onSurface.withValues(alpha: 0.55),
+            ),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 20),
+          OutlinedButton.icon(
+            onPressed: () => showTransferLog(context, _log),
+            icon: const Icon(Icons.terminal_rounded, size: 16),
+            label: const Text('View Logs'),
+          ),
+          const SizedBox(height: 10),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Go back'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildResult({
     required IconData icon,
     required String title,
     required String subtitle,
-    bool isError = false,
   }) {
     final cs = Theme.of(context).colorScheme;
-    final color = isError ? cs.error : cs.onSurface.withValues(alpha: 0.4);
+    final color = cs.onSurface.withValues(alpha: 0.4);
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 48),
@@ -1142,33 +1396,14 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                 ?.copyWith(fontWeight: FontWeight.w700),
           ),
           const SizedBox(height: 6),
-          if (isError && subtitle.contains('\n'))
-            Container(
-              margin: const EdgeInsets.symmetric(horizontal: 20),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: cs.errorContainer.withValues(alpha: 0.35),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: SelectableText(
-                subtitle,
-                style: TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                  color: cs.onSurface.withValues(alpha: 0.7),
-                  height: 1.5,
-                ),
-              ),
-            )
-          else
-            Text(
-              subtitle,
-              style: TextStyle(
-                fontSize: 14,
-                color: cs.onSurface.withValues(alpha: 0.55),
-              ),
-              textAlign: TextAlign.center,
+          Text(
+            subtitle,
+            style: TextStyle(
+              fontSize: 14,
+              color: cs.onSurface.withValues(alpha: 0.55),
             ),
+            textAlign: TextAlign.center,
+          ),
           const SizedBox(height: 28),
           FilledButton(
             onPressed: () => Navigator.of(context).pop(),

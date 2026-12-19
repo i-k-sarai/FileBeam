@@ -1,21 +1,29 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
+
+import 'dart:io';
 
 import '../crypto.dart';
 import '../firebase_service.dart';
 import '../services/foreground_service.dart';
 import '../services/history_service.dart';
+import '../services/transfer_log.dart';
 import '../services/user_service.dart';
 import '../services/app_feedback.dart';
 import '../signaling.dart';
 import '../peer.dart';
 import '../transfer.dart';
+import '../widgets/log_viewer.dart';
 import 'receiver_screen.dart';
 
 enum SenderState {
@@ -47,16 +55,33 @@ class SenderScreen extends StatefulWidget {
   });
 
   @override
-  State<SenderScreen> createState() => _SenderScreenState();
+  State<SenderScreen> createState() => SenderScreenState();
 }
 
-class _SenderScreenState extends State<SenderScreen> {
+class SenderScreenState extends State<SenderScreen> {
   SenderState _state = SenderState.pickFiles;
   List<TransferFile> _files = [];
   String _shareUrl = '';
   String _verificationCode = '';
   TransferProgress? _progress;
   String _error = '';
+  final _log = TransferLog();
+
+  /// Exposed for the parent AppBar to show the log icon.
+  TransferLog get log => _log;
+  bool get isActiveTransfer => _state != SenderState.pickFiles;
+
+  /// Notifies parent when active-transfer status changes.
+  final activeNotifier = ValueNotifier<bool>(false);
+
+  @override
+  void setState(VoidCallback fn) {
+    final wasBefore = isActiveTransfer;
+    super.setState(fn);
+    if (isActiveTransfer != wasBefore) {
+      activeNotifier.value = isActiveTransfer;
+    }
+  }
 
   PeerManager? _peer;
   FileSender? _sender;
@@ -65,6 +90,7 @@ class _SenderScreenState extends State<SenderScreen> {
   StreamSubscription? _cleanupSub;
   bool _peerCreated = false;
   Timer? _completionTimer;
+  final _qrKey = GlobalKey();
 
   // Stored for use in callbacks
   EcdhKeyPairWrapper? _keyPair;
@@ -88,10 +114,123 @@ class _SenderScreenState extends State<SenderScreen> {
     _keys = null;
   }
 
-  Future<void> _pickFiles() async {
+  void _showPickerOptions() {
+    final cs = Theme.of(context).colorScheme;
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'Add files from',
+                style: Theme.of(ctx).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 16),
+              ListTile(
+                leading: Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(
+                    Icons.folder_outlined,
+                    color: cs.onPrimaryContainer,
+                    size: 22,
+                  ),
+                ),
+                title: const Text('Files'),
+                subtitle: Text(
+                  'Browse documents, archives, and other files',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onSurface.withValues(alpha: 0.5),
+                  ),
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickFromStorage();
+                },
+              ),
+              const SizedBox(height: 6),
+              ListTile(
+                leading: Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: cs.secondaryContainer,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(
+                    Icons.photo_library_outlined,
+                    color: cs.onSecondaryContainer,
+                    size: 22,
+                  ),
+                ),
+                title: const Text('Gallery'),
+                subtitle: Text(
+                  'Pick photos and videos from your gallery',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onSurface.withValues(alpha: 0.5),
+                  ),
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickFromGallery();
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickFromStorage() async {
     final pickedFiles = await FilePicker.pickFiles();
     if (pickedFiles.isEmpty) return;
+    await _processPickedFiles(pickedFiles);
+  }
 
+  Future<void> _pickFromGallery() async {
+    final picker = ImagePicker();
+    final images = await picker.pickMultiImage();
+    if (images.isEmpty) return;
+
+    final files = <TransferFile>[];
+    for (final xfile in images) {
+      final bytes = await xfile.readAsBytes();
+      final ext = xfile.name.split('.').length > 1
+          ? xfile.name.split('.').last
+          : '';
+      files.add(
+        TransferFile(
+          name: xfile.name,
+          size: bytes.length,
+          type: ext,
+          data: bytes,
+        ),
+      );
+    }
+    if (files.isNotEmpty) {
+      setState(() => _files = [..._files, ...files]);
+    }
+  }
+
+  Future<void> _processPickedFiles(List<PlatformFile> pickedFiles) async {
     final files = <TransferFile>[];
     for (final pf in pickedFiles) {
       final bytes = await pf.readAsBytes();
@@ -106,12 +245,13 @@ class _SenderScreenState extends State<SenderScreen> {
     }
 
     if (files.isNotEmpty) {
-      setState(() => _files = files);
+      setState(() => _files = [..._files, ...files]);
     }
   }
 
   void _onDataChannelOpen() {
     if (!mounted) return;
+    _log.info('Data channel opened');
     setState(() => _state = SenderState.handshake);
     _sendHandshake();
   }
@@ -134,6 +274,7 @@ class _SenderScreenState extends State<SenderScreen> {
   }
 
   void _onDataChannelClose() {
+    _log.warn('Data channel closed (state: $_state)');
     if (!mounted ||
         _state == SenderState.done ||
         _state == SenderState.error ||
@@ -153,6 +294,7 @@ class _SenderScreenState extends State<SenderScreen> {
     // During handshake: receive receiver's public key + HMAC
     if (_keys == null) {
       try {
+        _log.info('Received handshake from receiver');
         final msg = decodeHandshakeMessage(data);
         final valid = await verifyHandshakeHMAC(
           _secretBytes!,
@@ -162,6 +304,7 @@ class _SenderScreenState extends State<SenderScreen> {
           msg.hmac,
         );
         if (!valid) {
+          _log.error('HMAC verification failed — possible MITM');
           setState(() {
             _state = SenderState.error;
             _error = 'Handshake verification failed. The connection may have been intercepted.';
@@ -178,6 +321,7 @@ class _SenderScreenState extends State<SenderScreen> {
           _sid,
         );
         _keys = derived;
+        _log.info('Keys derived, verification code: ${derived.verificationCode}');
 
         setState(() {
           _verificationCode = derived.verificationCode;
@@ -185,6 +329,7 @@ class _SenderScreenState extends State<SenderScreen> {
         });
 
         // Compute hashes and send manifest
+        _log.info('Computing file hashes...');
         final manifest = <FileManifestEntry>[];
         for (final file in _files) {
           final hash = await computeFileHash(file.data);
@@ -196,6 +341,7 @@ class _SenderScreenState extends State<SenderScreen> {
               hash: hash,
             ),
           );
+          _log.info('Hashed ${file.name} (${formatBytes(file.size)})');
         }
 
         final transport = _PeerTransport(_peer!);
@@ -214,8 +360,10 @@ class _SenderScreenState extends State<SenderScreen> {
             }
           },
         );
+        _log.info('Manifest sent with ${_files.length} file(s)');
         await _sender!.sendManifest();
       } catch (e) {
+        _log.error('Handshake failed: $e');
         if (mounted) {
           setState(() {
             _state = SenderState.error;
@@ -232,6 +380,7 @@ class _SenderScreenState extends State<SenderScreen> {
       final result = await decryptFrame(_keys!.receiverKey, data);
 
       if (result.type == FrameType.accept) {
+        _log.info('Receiver accepted — starting file transfer');
         setState(() => _state = SenderState.sending);
         WakelockPlus.enable();
         await TransferForegroundService.start(
@@ -244,6 +393,7 @@ class _SenderScreenState extends State<SenderScreen> {
         }
         await sender.sendFiles();
         if (mounted && _state == SenderState.sending) {
+          _log.info('All chunks sent, awaiting receiver confirmation');
           setState(() => _state = SenderState.awaitingConfirmation);
           _completionTimer = Timer(const Duration(seconds: 45), () {
             _failTransfer(
@@ -252,6 +402,7 @@ class _SenderScreenState extends State<SenderScreen> {
           });
         }
       } else if (result.type == FrameType.transferComplete) {
+        _log.info('Receiver confirmed transfer complete');
         _completionTimer?.cancel();
         _completionTimer = null;
         final sender = _sender;
@@ -295,9 +446,9 @@ class _SenderScreenState extends State<SenderScreen> {
         }
       } else if (result.type == FrameType.transferFailed) {
         final reason = String.fromCharCodes(result.plaintext);
-        await _failTransfer(
-          reason.isEmpty ? 'The recipient could not verify the files.' : reason,
-        );
+        final msg = reason.isEmpty ? 'The recipient could not verify the files.' : reason;
+        _log.error('Transfer failed: $msg');
+        await _failTransfer(msg);
       } else if (result.type == FrameType.reject) {
         _completionTimer?.cancel();
         setState(() => _state = SenderState.rejected);
@@ -309,14 +460,17 @@ class _SenderScreenState extends State<SenderScreen> {
           type: FeedbackType.info,
         );
       } else if (result.type == FrameType.cancel) {
+        _log.warn('Receiver cancelled the transfer');
         await _failTransfer('The recipient cancelled the transfer.');
       }
     } catch (e) {
+      _log.error('Message processing error: $e');
       await _failTransfer('Transfer could not be completed. $e');
     }
   }
 
   void _onConnectionFailed(String reason) {
+    _log.error('Connection failed: $reason');
     _failTransfer(reason);
   }
 
@@ -348,6 +502,8 @@ class _SenderScreenState extends State<SenderScreen> {
 
   Future<void> _startSession() async {
     if (_files.isEmpty) return;
+    _log.clear();
+    _log.info('Starting session with ${_files.length} file(s)');
     setState(() {
       _state = SenderState.creating;
       _error = '';
@@ -362,6 +518,7 @@ class _SenderScreenState extends State<SenderScreen> {
       await createSession(sid, uid);
 
       final url = 'https://p2p-file-transfer-ipy4.vercel.app/s/$sid#$secret';
+      _log.info('Session created: $sid');
       setState(() {
         _shareUrl = url;
         _state = SenderState.waiting;
@@ -427,6 +584,34 @@ class _SenderScreenState extends State<SenderScreen> {
 
   Future<void> _handleShare() async {
     await SharePlus.instance.share(ShareParams(text: _shareUrl));
+  }
+
+  Future<void> _handleShareQR() async {
+    try {
+      final boundary = _qrKey.currentContext?.findRenderObject()
+          as RenderRepaintBoundary?;
+      if (boundary == null) return;
+      final image = await boundary.toImage(pixelRatio: 3.0);
+      final byteData = await image.toByteData(
+        format: ui.ImageByteFormat.png,
+      );
+      if (byteData == null) return;
+      final pngBytes = byteData.buffer.asUint8List();
+      final dir = await getTemporaryDirectory();
+      final file = File('${dir.path}/filebeam_qr.png');
+      await file.writeAsBytes(pngBytes);
+      await SharePlus.instance.share(
+        ShareParams(files: [XFile(file.path)]),
+      );
+    } catch (e) {
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: 'Could not share QR code.',
+          type: FeedbackType.error,
+        );
+      }
+    }
   }
 
   Future<void> _handleCopy() async {
@@ -925,7 +1110,7 @@ class _SenderScreenState extends State<SenderScreen> {
     return Column(
       children: [
         GestureDetector(
-          onTap: _pickFiles,
+          onTap: _showPickerOptions,
           child: Container(
             padding: const EdgeInsets.fromLTRB(20, 22, 20, 18),
             decoration: BoxDecoration(
@@ -957,7 +1142,7 @@ class _SenderScreenState extends State<SenderScreen> {
                 ),
                 const SizedBox(height: 5),
                 Text(
-                  'Select one or more files from your device.',
+                  'Select from files or gallery.',
                   style: TextStyle(
                     fontSize: 13,
                     color: cs.onSurface.withValues(alpha: 0.58),
@@ -967,9 +1152,9 @@ class _SenderScreenState extends State<SenderScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
-                    onPressed: _pickFiles,
+                    onPressed: _showPickerOptions,
                     icon: const Icon(Icons.add_rounded),
-                    label: const Text('Browse files'),
+                    label: const Text('Add files'),
                   ),
                 ),
               ],
@@ -1101,15 +1286,24 @@ class _SenderScreenState extends State<SenderScreen> {
           ],
         ),
         const SizedBox(height: 24),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: QrImageView(
-              data: _shareUrl,
-              size: 180,
-              backgroundColor: Colors.white,
+        RepaintBoundary(
+          key: _qrKey,
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: QrImageView(
+                data: _shareUrl,
+                size: 180,
+                backgroundColor: Colors.white,
+              ),
             ),
           ),
+        ),
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+          onPressed: _handleShareQR,
+          icon: const Icon(Icons.image_outlined, size: 18),
+          label: const Text('Share QR'),
         ),
         const SizedBox(height: 24),
         Row(
@@ -1220,34 +1414,105 @@ class _SenderScreenState extends State<SenderScreen> {
 
   Widget _buildAwaitingConfirmation() {
     final cs = Theme.of(context).colorScheme;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
+    final p = _progress;
+
+    return Column(
+      children: [
+        Row(
           children: [
-            SizedBox(
-              width: 36,
-              height: 36,
-              child: CircularProgressIndicator(
-                strokeWidth: 3,
-                color: cs.primary,
+            Expanded(
+              child: Text(
+                'All files sent',
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-            const SizedBox(height: 16),
-            Text(
-              'Verifying delivery',
-              style: Theme.of(context).textTheme.titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'The receiver is checking each file before we mark this transfer complete.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: cs.tertiary,
+              ),
             ),
           ],
         ),
-      ),
+        const SizedBox(height: 4),
+        Text(
+          'Waiting for the receiver to verify each file...',
+          style: TextStyle(
+            fontSize: 13,
+            color: cs.onSurface.withValues(alpha: 0.55),
+          ),
+        ),
+        if (_verificationCode.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Text(
+            'Verified: $_verificationCode',
+            style: TextStyle(
+              fontSize: 12,
+              color: cs.onSurface.withValues(alpha: 0.5),
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        // Show all files as completed
+        ..._files.map((file) => Card(
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.check_circle, size: 16, color: cs.primary),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        file.name,
+                        style: const TextStyle(fontSize: 13),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Text(
+                      formatBytes(file.size),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurface.withValues(alpha: 0.4),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )),
+        const SizedBox(height: 12),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: const LinearProgressIndicator(value: 1.0, minHeight: 8),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              p != null
+                  ? '${formatBytes(p.totalBytes)} / ${formatBytes(p.totalBytes)}'
+                  : formatBytes(_totalSize),
+              style: TextStyle(
+                fontSize: 12,
+                color: cs.onSurface.withValues(alpha: 0.5),
+              ),
+            ),
+            Text(
+              'Verifying',
+              style: TextStyle(fontSize: 12, color: cs.tertiary),
+            ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -1452,6 +1717,71 @@ class _SenderScreenState extends State<SenderScreen> {
     );
   }
 
+  Widget _buildError() {
+    final cs = Theme.of(context).colorScheme;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 48),
+      child: Column(
+        children: [
+          Container(
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(
+              color: cs.error.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(22),
+            ),
+            child: Icon(Icons.warning_rounded, color: cs.error, size: 30),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'Transfer failed',
+            style: Theme.of(context).textTheme.titleLarge
+                ?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _error,
+            style: TextStyle(
+              fontSize: 14,
+              color: cs.onSurface.withValues(alpha: 0.55),
+            ),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 20),
+          OutlinedButton.icon(
+            onPressed: () => showTransferLog(context, _log),
+            icon: const Icon(Icons.terminal_rounded, size: 16),
+            label: const Text('View Logs'),
+          ),
+          const SizedBox(height: 10),
+          FilledButton(
+            onPressed: () {
+              _cleanup();
+              _peerCreated = false;
+              WakelockPlus.disable();
+              setState(() {
+                _state = SenderState.pickFiles;
+                _shareUrl = '';
+                _verificationCode = '';
+                _progress = null;
+                _error = '';
+              });
+              // Keep _files so user can retry with same files
+              _startSession();
+            },
+            child: const Text('Retry'),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: _handleReset,
+            child: const Text('Start over'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildRejected() {
     return _buildResultScreen(
       icon: Icons.block_rounded,
@@ -1460,23 +1790,13 @@ class _SenderScreenState extends State<SenderScreen> {
     );
   }
 
-  Widget _buildError() {
-    return _buildResultScreen(
-      icon: Icons.warning_rounded,
-      title: 'Transfer failed',
-      subtitle: _error,
-      isError: true,
-    );
-  }
-
   Widget _buildResultScreen({
     required IconData icon,
     required String title,
     required String subtitle,
-    bool isError = false,
   }) {
     final cs = Theme.of(context).colorScheme;
-    final color = isError ? cs.error : cs.onSurface.withValues(alpha: 0.4);
+    final color = cs.onSurface.withValues(alpha: 0.4);
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 48),
