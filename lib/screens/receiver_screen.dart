@@ -232,6 +232,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         // Set up receiver
         final transport = _PeerTransport(_peer!);
         _receiver = FileReceiver(transport: transport, keys: derived);
+        _receiver!.onLog = (msg) => _log.info(msg);
         _receiver!.onManifestCb = (manifest) {
           _log.info('Manifest received: ${manifest.length} file(s)');
           for (final f in manifest) {
