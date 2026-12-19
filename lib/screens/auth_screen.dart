@@ -1,6 +1,66 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/user_service.dart';
+
+/// Maps Firebase Auth error codes and common exceptions to user-friendly text.
+String _friendlyAuthError(Object error) {
+  // FirebaseAuthException carries a code we can match on.
+  if (error is FirebaseAuthException) {
+    switch (error.code) {
+      // Login
+      case 'user-not-found':
+        return 'No account found with this email. Check the address or sign up.';
+      case 'wrong-password':
+      case 'invalid-credential':
+        return 'Incorrect email or password. Please try again.';
+      case 'user-disabled':
+        return 'This account has been disabled. Contact support.';
+      case 'too-many-requests':
+        return 'Too many attempts. Please wait a moment and try again.';
+      case 'invalid-email':
+        return 'That email address is not valid.';
+
+      // Signup
+      case 'email-already-in-use':
+        return 'An account with this email already exists. Try logging in.';
+      case 'weak-password':
+        return 'Password is too weak. Use at least 6 characters.';
+      case 'operation-not-allowed':
+        return 'This sign-in method is not enabled. Contact support.';
+
+      // Phone auth
+      case 'invalid-phone-number':
+        return 'The phone number is not valid. Include the country code (e.g. +1).';
+      case 'invalid-verification-code':
+        return 'The code you entered is incorrect. Check and try again.';
+      case 'session-expired':
+        return 'The verification code has expired. Request a new one.';
+      case 'quota-exceeded':
+        return 'SMS quota exceeded. Please try again later.';
+
+      // Linking (anonymous → email)
+      case 'credential-already-in-use':
+        return 'This credential is already linked to another account.';
+      case 'provider-already-linked':
+        return 'This account is already linked.';
+
+      // Network
+      case 'network-request-failed':
+        return 'Network error. Check your internet connection and try again.';
+    }
+  }
+
+  // Generic Exception with a message
+  final msg = error.toString().replaceAll('Exception: ', '');
+
+  // Strip the Firebase "[code] " prefix if present
+  final bracketMatch = RegExp(r'^\[[\w-]+\]\s*').firstMatch(msg);
+  if (bracketMatch != null) {
+    return msg.substring(bracketMatch.end);
+  }
+  return msg;
+}
 
 class AuthScreen extends StatefulWidget {
   const AuthScreen({super.key});
@@ -83,7 +143,7 @@ class _AuthScreenState extends State<AuthScreen>
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = e.toString().replaceAll('Exception: ', '');
+          _error = _friendlyAuthError(e);
           _loading = false;
         });
       }
@@ -138,7 +198,7 @@ class _AuthScreenState extends State<AuthScreen>
         } catch (e) {
           if (mounted) {
             setState(() {
-              _error = e.toString();
+              _error = _friendlyAuthError(e);
               _loading = false;
             });
           }
@@ -170,7 +230,7 @@ class _AuthScreenState extends State<AuthScreen>
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = e.toString().replaceAll('Exception: ', '');
+          _error = _friendlyAuthError(e);
           _loading = false;
         });
       }

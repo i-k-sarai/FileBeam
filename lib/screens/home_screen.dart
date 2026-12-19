@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../services/transfer_log.dart';
 import '../services/user_service.dart';
+import '../widgets/log_viewer.dart';
 import 'auth_screen.dart';
 import 'friends_screen.dart';
 import 'history_screen.dart';
@@ -34,6 +36,7 @@ class HomeScreenState extends State<HomeScreen> {
   StreamSubscription? _notifSub;
   StreamSubscription? _friendReqSub;
 
+  final _senderKey = GlobalKey<SenderScreenState>();
   final _historyKey = GlobalKey<HistoryScreenState>();
   final _friendsKey = GlobalKey<FriendsScreenState>();
 
@@ -42,10 +45,19 @@ class HomeScreenState extends State<HomeScreen> {
     super.initState();
     _listenNotifications();
     _listenFriendRequests();
+    // Listen after first frame so the sender GlobalKey is attached.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _senderKey.currentState?.activeNotifier.addListener(_onSenderStateChanged);
+    });
+  }
+
+  void _onSenderStateChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    _senderKey.currentState?.activeNotifier.removeListener(_onSenderStateChanged);
     _notifSub?.cancel();
     _friendReqSub?.cancel();
     super.dispose();
@@ -210,6 +222,27 @@ class HomeScreenState extends State<HomeScreen> {
         backgroundColor: Theme.of(context).scaffoldBackgroundColor,
         scrolledUnderElevation: 0,
         actions: [
+          // Transfer log icon when sender is in active transfer
+          if (_currentIndex == 0 &&
+              _senderKey.currentState != null &&
+              _senderKey.currentState!.isActiveTransfer)
+            ListenableBuilder(
+              listenable: _senderKey.currentState!.log,
+              builder: (ctx, _) => IconButton(
+                icon: Badge(
+                  isLabelVisible: _senderKey.currentState!.log.entries.any(
+                    (e) => e.level == LogLevel.error,
+                  ),
+                  smallSize: 8,
+                  child: const Icon(Icons.terminal_rounded, size: 20),
+                ),
+                tooltip: 'Transfer log',
+                onPressed: () => showTransferLog(
+                  context,
+                  _senderKey.currentState!.log,
+                ),
+              ),
+            ),
           // Only show login button if NOT logged in
           if (!UserService.isLoggedIn)
             IconButton(
@@ -223,6 +256,7 @@ class HomeScreenState extends State<HomeScreen> {
         index: _currentIndex,
         children: [
           SenderScreen(
+            key: _senderKey,
             incomingRequests: _incomingTransfers,
             onAllowRequest: allowTransfer,
             onDenyRequest: denyTransfer,

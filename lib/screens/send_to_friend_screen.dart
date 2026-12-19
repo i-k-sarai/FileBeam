@@ -3,17 +3,20 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../crypto.dart';
 import '../firebase_service.dart';
 import '../services/foreground_service.dart';
 import '../services/history_service.dart';
+import '../services/transfer_log.dart';
 import '../services/app_feedback.dart';
 import '../services/user_service.dart';
 import '../signaling.dart';
 import '../peer.dart';
 import '../transfer.dart';
+import '../widgets/log_viewer.dart';
 
 class SendToFriendScreen extends StatefulWidget {
   final UserProfile friend;
@@ -43,6 +46,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
   String _verificationCode = '';
   TransferProgress? _progress;
   String _error = '';
+  final _log = TransferLog();
 
   PeerManager? _peer;
   FileSender? _sender;
@@ -74,7 +78,92 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
     TransferForegroundService.stop();
   }
 
-  Future<void> _pickFiles() async {
+  void _showPickerOptions() {
+    final cs = Theme.of(context).colorScheme;
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'Add files from',
+                style: Theme.of(ctx).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 16),
+              ListTile(
+                leading: Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: cs.primaryContainer,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(
+                    Icons.folder_outlined,
+                    color: cs.onPrimaryContainer,
+                    size: 22,
+                  ),
+                ),
+                title: const Text('Files'),
+                subtitle: Text(
+                  'Browse documents, archives, and other files',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onSurface.withValues(alpha: 0.5),
+                  ),
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickFromStorage();
+                },
+              ),
+              const SizedBox(height: 6),
+              ListTile(
+                leading: Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: cs.secondaryContainer,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(
+                    Icons.photo_library_outlined,
+                    color: cs.onSecondaryContainer,
+                    size: 22,
+                  ),
+                ),
+                title: const Text('Gallery'),
+                subtitle: Text(
+                  'Pick photos and videos from your gallery',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onSurface.withValues(alpha: 0.5),
+                  ),
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _pickFromGallery();
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickFromStorage() async {
     final pickedFiles = await FilePicker.pickFiles();
     if (pickedFiles.isEmpty) return;
 
@@ -90,14 +179,39 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         ),
       );
     }
-
     if (files.isNotEmpty) {
-      setState(() => _files = files);
+      setState(() => _files = [..._files, ...files]);
+    }
+  }
+
+  Future<void> _pickFromGallery() async {
+    final picker = ImagePicker();
+    final images = await picker.pickMultiImage();
+    if (images.isEmpty) return;
+
+    final files = <TransferFile>[];
+    for (final xfile in images) {
+      final bytes = await xfile.readAsBytes();
+      final ext = xfile.name.split('.').length > 1
+          ? xfile.name.split('.').last
+          : '';
+      files.add(
+        TransferFile(
+          name: xfile.name,
+          size: bytes.length,
+          type: ext,
+          data: bytes,
+        ),
+      );
+    }
+    if (files.isNotEmpty) {
+      setState(() => _files = [..._files, ...files]);
     }
   }
 
   void _onDataChannelOpen() {
     if (!mounted) return;
+    _log.info('Data channel opened');
     setState(() => _state = _State.handshake);
     _sendHandshake();
   }
@@ -120,6 +234,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
   }
 
   void _onDataChannelClose() {
+    _log.warn('Data channel closed (state: $_state)');
     if (!mounted ||
         _state == _State.done ||
         _state == _State.error ||
@@ -134,6 +249,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
 
     if (_keys == null) {
       try {
+        _log.info('Received handshake from receiver');
         final msg = decodeHandshakeMessage(data);
         final valid = await verifyHandshakeHMAC(
           _secretBytes!,
@@ -143,6 +259,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           msg.hmac,
         );
         if (!valid) {
+          _log.error('HMAC verification failed');
           setState(() {
             _state = _State.error;
             _error = 'Handshake verification failed.';
@@ -159,12 +276,14 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           _sid,
         );
         _keys = derived;
+        _log.info('Keys derived, code: ${derived.verificationCode}');
 
         setState(() {
           _verificationCode = derived.verificationCode;
           _state = _State.ready;
         });
 
+        _log.info('Computing file hashes...');
         final manifest = <FileManifestEntry>[];
         for (final file in _files) {
           final hash = await computeFileHash(file.data);
@@ -176,6 +295,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
               hash: hash,
             ),
           );
+          _log.info('Hashed ${file.name} (${formatBytes(file.size)})');
         }
 
         final transport = _PeerTransport(_peer!);
@@ -194,8 +314,10 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
             }
           },
         );
+        _log.info('Manifest sent with ${_files.length} file(s)');
         await _sender!.sendManifest();
       } catch (e) {
+        _log.error('Handshake failed: $e');
         if (mounted) {
           setState(() {
             _state = _State.error;
@@ -211,6 +333,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
       final result = await decryptFrame(_keys!.receiverKey, data);
 
       if (result.type == FrameType.accept) {
+        _log.info('Receiver accepted — starting file transfer');
         setState(() => _state = _State.sending);
         WakelockPlus.enable();
         await TransferForegroundService.start(
@@ -223,6 +346,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         }
         await sender.sendFiles();
         if (mounted && _state == _State.sending) {
+          _log.info('All chunks sent, awaiting receiver confirmation');
           setState(() => _state = _State.awaitingConfirmation);
           _completionTimer = Timer(const Duration(seconds: 45), () {
             _failTransfer(
@@ -231,6 +355,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           });
         }
       } else if (result.type == FrameType.transferComplete) {
+        _log.info('Receiver confirmed transfer complete');
         _completionTimer?.cancel();
         _completionTimer = null;
         final sender = _sender;
@@ -274,9 +399,9 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         }
       } else if (result.type == FrameType.transferFailed) {
         final reason = String.fromCharCodes(result.plaintext);
-        await _failTransfer(
-          reason.isEmpty ? 'The recipient could not verify the files.' : reason,
-        );
+        final msg = reason.isEmpty ? 'The recipient could not verify the files.' : reason;
+        _log.error('Transfer failed: $msg');
+        await _failTransfer(msg);
       } else if (result.type == FrameType.reject) {
         _completionTimer?.cancel();
         setState(() => _state = _State.rejected);
@@ -288,14 +413,17 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           type: FeedbackType.info,
         );
       } else if (result.type == FrameType.cancel) {
+        _log.warn('Receiver cancelled the transfer');
         await _failTransfer('The recipient cancelled the transfer.');
       }
     } catch (error) {
+      _log.error('Message processing error: $error');
       await _failTransfer('Transfer could not be completed. $error');
     }
   }
 
   void _onConnectionFailed(String reason) {
+    _log.error('Connection failed: $reason');
     _failTransfer(reason);
   }
 
@@ -325,6 +453,8 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
 
   Future<void> _startSession() async {
     if (_files.isEmpty) return;
+    _log.clear();
+    _log.info('Starting session with ${_files.length} file(s) to ${widget.friend.displayName}');
     setState(() {
       _state = _State.creating;
       _error = '';
@@ -593,6 +723,23 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
             ),
           ],
         ),
+        actions: [
+          if (_state != _State.pickFiles)
+            ListenableBuilder(
+              listenable: _log,
+              builder: (ctx, _) => IconButton(
+                icon: Badge(
+                  isLabelVisible: _log.entries.any(
+                    (e) => e.level == LogLevel.error,
+                  ),
+                  smallSize: 8,
+                  child: const Icon(Icons.terminal_rounded, size: 20),
+                ),
+                tooltip: 'Transfer log',
+                onPressed: () => showTransferLog(context, _log),
+              ),
+            ),
+        ],
         backgroundColor: Theme.of(context).scaffoldBackgroundColor,
         scrolledUnderElevation: 0,
       ),
@@ -648,12 +795,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           subtitle: '${widget.friend.displayName} declined the transfer.',
         );
       case _State.error:
-        return _buildResult(
-          icon: Icons.warning_rounded,
-          title: 'Transfer failed',
-          subtitle: _error,
-          isError: true,
-        );
+        return _buildErrorResult();
     }
   }
 
@@ -689,7 +831,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         const SizedBox(height: 20),
         // File picker card
         GestureDetector(
-          onTap: _pickFiles,
+          onTap: _showPickerOptions,
           child: Container(
             padding: const EdgeInsets.fromLTRB(20, 22, 20, 18),
             decoration: BoxDecoration(
@@ -721,7 +863,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Files go directly to ${widget.friend.displayName}.',
+                  'Select from files or gallery.',
                   style: TextStyle(
                     fontSize: 13,
                     color: cs.onSurface.withValues(alpha: 0.55),
@@ -731,9 +873,9 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.tonalIcon(
-                    onPressed: _pickFiles,
+                    onPressed: _showPickerOptions,
                     icon: const Icon(Icons.add_rounded),
-                    label: Text(_files.isEmpty ? 'Browse files' : 'Add more'),
+                    label: Text(_files.isEmpty ? 'Add files' : 'Add more'),
                   ),
                 ),
               ],
@@ -987,34 +1129,105 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
 
   Widget _buildAwaitingConfirmation() {
     final cs = Theme.of(context).colorScheme;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
+    final p = _progress;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
           children: [
-            SizedBox(
-              width: 36,
-              height: 36,
-              child: CircularProgressIndicator(
-                strokeWidth: 3,
-                color: cs.primary,
+            Expanded(
+              child: Text(
+                'All files sent',
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
-            const SizedBox(height: 16),
-            Text(
-              'Verifying delivery',
-              style: Theme.of(context).textTheme.titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '${widget.friend.displayName} is verifying the received files.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: cs.tertiary,
+              ),
             ),
           ],
         ),
-      ),
+        const SizedBox(height: 4),
+        Text(
+          '${widget.friend.displayName} is verifying the files...',
+          style: TextStyle(
+            fontSize: 13,
+            color: cs.onSurface.withValues(alpha: 0.55),
+          ),
+        ),
+        if (_verificationCode.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Text(
+            'Verified: $_verificationCode',
+            style: TextStyle(
+              fontSize: 12,
+              color: cs.onSurface.withValues(alpha: 0.5),
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        ..._files.map((file) => Card(
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.check_circle, size: 16, color: cs.primary),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        file.name,
+                        style: const TextStyle(fontSize: 13),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Text(
+                      formatBytes(file.size),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurface.withValues(alpha: 0.4),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )),
+        const SizedBox(height: 12),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: const LinearProgressIndicator(value: 1.0, minHeight: 8),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              p != null
+                  ? '${formatBytes(p.totalBytes)} / ${formatBytes(p.totalBytes)}'
+                  : formatBytes(_totalSize),
+              style: TextStyle(
+                fontSize: 12,
+                color: cs.onSurface.withValues(alpha: 0.5),
+              ),
+            ),
+            Text(
+              'Verifying',
+              style: TextStyle(fontSize: 12, color: cs.tertiary),
+            ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -1087,37 +1300,65 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           final isCurrentFile = i == p.fileIndex;
           final isCompleted = i < p.fileIndex;
 
+          final filePct = isCompleted
+              ? 1.0
+              : (isCurrentFile && p.fileTotalBytes > 0
+                    ? p.fileBytesTransferred / p.fileTotalBytes
+                    : 0.0);
+
           return Card(
             margin: const EdgeInsets.symmetric(vertical: 4),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              child: Row(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (isCompleted)
-                    Icon(Icons.check_circle, size: 18, color: cs.primary)
-                  else if (isCurrentFile)
-                    Icon(Icons.upload_rounded, size: 18, color: cs.tertiary)
-                  else
-                    Icon(
-                      Icons.circle_outlined,
-                      size: 18,
-                      color: cs.onSurface.withValues(alpha: 0.2),
-                    ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      file.name,
-                      style: const TextStyle(fontSize: 13),
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                  Row(
+                    children: [
+                      if (isCompleted)
+                        Icon(Icons.check_circle, size: 16, color: cs.primary)
+                      else if (isCurrentFile)
+                        Icon(Icons.upload_rounded, size: 16, color: cs.tertiary)
+                      else
+                        Icon(
+                          Icons.circle_outlined,
+                          size: 16,
+                          color: cs.onSurface.withValues(alpha: 0.2),
+                        ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          file.name,
+                          style: const TextStyle(fontSize: 13),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      Text(
+                        formatBytes(file.size),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurface.withValues(alpha: 0.4),
+                        ),
+                      ),
+                      if (isCurrentFile) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          formatSpeed(p.speedBps),
+                          style: TextStyle(fontSize: 11, color: cs.tertiary),
+                        ),
+                      ],
+                    ],
                   ),
-                  Text(
-                    formatBytes(file.size),
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: cs.onSurface.withValues(alpha: 0.4),
+                  if (isCurrentFile || isCompleted) ...[
+                    const SizedBox(height: 6),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value: filePct,
+                        minHeight: 4,
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ),
@@ -1171,14 +1412,77 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
     );
   }
 
+  Widget _buildErrorResult() {
+    final cs = Theme.of(context).colorScheme;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 48),
+      child: Column(
+        children: [
+          Container(
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(
+              color: cs.error.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(22),
+            ),
+            child: Icon(Icons.warning_rounded, color: cs.error, size: 30),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'Transfer failed',
+            style: Theme.of(context).textTheme.titleLarge
+                ?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _error,
+            style: TextStyle(
+              fontSize: 14,
+              color: cs.onSurface.withValues(alpha: 0.55),
+            ),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 20),
+          OutlinedButton.icon(
+            onPressed: () => showTransferLog(context, _log),
+            icon: const Icon(Icons.terminal_rounded, size: 16),
+            label: const Text('View Logs'),
+          ),
+          const SizedBox(height: 10),
+          FilledButton(
+            onPressed: () {
+              _cleanup();
+              _peerCreated = false;
+              WakelockPlus.disable();
+              setState(() {
+                _state = _State.pickFiles;
+                _verificationCode = '';
+                _progress = null;
+                _error = '';
+              });
+              // Keep _files so user can retry
+              _startSession();
+            },
+            child: const Text('Retry'),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Back'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildResult({
     required IconData icon,
     required String title,
     required String subtitle,
-    bool isError = false,
   }) {
     final cs = Theme.of(context).colorScheme;
-    final color = isError ? cs.error : cs.onSurface.withValues(alpha: 0.4);
+    final color = cs.onSurface.withValues(alpha: 0.4);
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 48),
