@@ -14,6 +14,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:pointycastle/export.dart' as pc;
 
 // ---------------------------------------------------------------------------
@@ -423,7 +424,18 @@ class CounterManager {
 final _sha256 = Sha256();
 
 Future<String> computeFileHash(Uint8List data) async {
+  // Offload to an isolate for files > 256 KB to avoid UI jank.
+  if (data.length > 256 * 1024) {
+    return compute(_computeFileHashIsolate, data);
+  }
   final hash = await _sha256.hash(data);
+  return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+}
+
+/// Top-level function for use with [compute].
+Future<String> _computeFileHashIsolate(Uint8List data) async {
+  final sha = Sha256();
+  final hash = await sha.hash(data);
   return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
 }
 

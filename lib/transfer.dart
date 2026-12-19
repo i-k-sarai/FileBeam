@@ -291,6 +291,9 @@ class FileReceiver {
 
   void Function(FileManifest)? onManifestCb;
   void Function(TransferProgress)? onProgressCb;
+  /// Called when all chunks have been received and verification begins.
+  /// Passes (fileIndex, totalFiles) for each file being verified.
+  void Function(int fileIndex, int totalFiles)? onVerifyProgressCb;
   Future<void> Function(List<ReceivedFile>)? onCompleteCb;
   void Function()? onAwaitingConfirmationCb;
   void Function(List<ReceivedFile>)? onVerifiedCb;
@@ -456,16 +459,23 @@ class FileReceiver {
     }
 
     try {
-      final results = await Future.wait(
-        List.generate(_manifest!.length, _assembleAndVerify),
-      );
-      if (results.any((file) => file == null)) {
-        const message = 'File verification failed on the receiving device.';
-        await _sendTransferResult(FrameType.transferFailed, message);
-        return;
+      // Verify files one by one so the UI can show per-file progress.
+      final total = _manifest!.length;
+      final receivedFiles = <ReceivedFile>[];
+      for (var i = 0; i < total; i++) {
+        onVerifyProgressCb?.call(i, total);
+        final file = await _assembleAndVerify(i);
+        if (file == null) {
+          const message = 'File verification failed on the receiving device.';
+          await _sendTransferResult(FrameType.transferFailed, message);
+          return;
+        }
+        receivedFiles.add(file);
       }
 
-      final receivedFiles = results.cast<ReceivedFile>();
+      // Signal verification complete
+      onVerifyProgressCb?.call(total, total);
+
       final lastFileIndex = _manifest!.length - 1;
       onProgressCb?.call(
         TransferProgress(
