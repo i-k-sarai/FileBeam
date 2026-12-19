@@ -38,6 +38,7 @@ enum SenderState {
   done,
   error,
   rejected,
+  connectionLost,
 }
 
 class SenderScreen extends StatefulWidget {
@@ -278,13 +279,34 @@ class SenderScreenState extends State<SenderScreen> {
     if (!mounted ||
         _state == SenderState.done ||
         _state == SenderState.error ||
-        _state == SenderState.rejected) {
+        _state == SenderState.rejected ||
+        _state == SenderState.connectionLost) {
       return;
     }
     // If we already sent all chunks and are waiting for confirmation,
     // the receiver likely verified fine and just closed the channel.
     // Don't fail — let the completion timer handle the timeout.
     if (_state == SenderState.awaitingConfirmation) return;
+
+    // If connection drops during an active transfer, offer reconnect
+    // instead of a hard failure.
+    if (_state == SenderState.sending ||
+        _state == SenderState.ready ||
+        _state == SenderState.handshake) {
+      _sender?.cancel();
+      _completionTimer?.cancel();
+      _completionTimer = null;
+      WakelockPlus.disable();
+      try { TransferForegroundService.stop(); } catch (_) {}
+      _peer?.close();
+      _peer = null;
+      _peerCreated = false;
+      _sender = null;
+      _keys = null;
+      _log.warn('Connection lost — ready to reconnect');
+      setState(() => _state = SenderState.connectionLost);
+      return;
+    }
     _failTransfer('Connection lost before the recipient confirmed the files.');
   }
 
@@ -360,6 +382,13 @@ class SenderScreenState extends State<SenderScreen> {
             }
           },
         );
+        _sender!.onLog = (msg) => _log.info(msg);
+        _sender!.onError = (msg) {
+          _log.error(msg);
+          if (mounted && _state == SenderState.sending) {
+            _failTransfer(msg);
+          }
+        };
         _log.info('Manifest sent with ${_files.length} file(s)');
         await _sender!.sendManifest();
       } catch (e) {
@@ -475,9 +504,45 @@ class SenderScreenState extends State<SenderScreen> {
   }
 
   Future<void> _failTransfer(String reason) async {
-    if (!mounted || _state == SenderState.done || _state == SenderState.error) {
+    if (!mounted ||
+        _state == SenderState.done ||
+        _state == SenderState.error ||
+        _state == SenderState.connectionLost) {
       return;
     }
+
+    // If the failure is a connection/send issue during active transfer,
+    // go to connectionLost so the user can retry.
+    final isConnectionIssue =
+        reason.contains('buffer did not drain') ||
+        reason.contains('Data channel') ||
+        reason.contains('Connection lost') ||
+        reason.contains('connection may have stalled');
+    final wasSending =
+        _state == SenderState.sending ||
+        _state == SenderState.ready ||
+        _state == SenderState.handshake;
+
+    if (isConnectionIssue && wasSending) {
+      _sender?.cancel();
+      _completionTimer?.cancel();
+      _completionTimer = null;
+      WakelockPlus.disable();
+      try { await TransferForegroundService.stop(); } catch (_) {}
+      if (!mounted) return;
+      _peer?.close();
+      _peer = null;
+      _peerCreated = false;
+      _sender = null;
+      _keys = null;
+      _log.warn('Connection issue: $reason');
+      setState(() {
+        _state = SenderState.connectionLost;
+        _error = reason;
+      });
+      return;
+    }
+
     _completionTimer?.cancel();
     _completionTimer = null;
     WakelockPlus.disable();
@@ -655,6 +720,22 @@ class SenderScreenState extends State<SenderScreen> {
       _progress = null;
       _error = '';
     });
+  }
+
+  /// Reconnect after connection loss. Keeps the same files, creates a fresh
+  /// session so the receiver can re-scan and the transfer restarts.
+  void _handleReconnect() {
+    _cleanup();
+    _peerCreated = false;
+    // Keep _files intact — that's the whole point.
+    _log.info('Reconnecting with ${_files.length} file(s)...');
+    setState(() {
+      _shareUrl = '';
+      _verificationCode = '';
+      _progress = null;
+      _error = '';
+    });
+    _startSession();
   }
 
   int get _totalSize => _files.fold(0, (s, f) => s + f.size);
@@ -1101,6 +1182,8 @@ class SenderScreenState extends State<SenderScreen> {
         return _buildRejected();
       case SenderState.error:
         return _buildError();
+      case SenderState.connectionLost:
+        return _buildConnectionLost();
     }
   }
 
@@ -1711,6 +1794,134 @@ class SenderScreenState extends State<SenderScreen> {
           FilledButton(
             onPressed: _handleReset,
             child: const Text('Send more files'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConnectionLost() {
+    final cs = Theme.of(context).colorScheme;
+    final p = _progress;
+    final pct = p != null && p.totalBytes > 0
+        ? p.totalBytesTransferred / p.totalBytes
+        : 0.0;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 24),
+      child: Column(
+        children: [
+          Container(
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(
+              color: cs.error.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(22),
+            ),
+            child: Icon(Icons.wifi_off_rounded, color: cs.error, size: 30),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'Connection lost',
+            style: Theme.of(context).textTheme.titleLarge
+                ?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'The connection dropped during the transfer.',
+            style: TextStyle(
+              fontSize: 14,
+              color: cs.onSurface.withValues(alpha: 0.55),
+            ),
+            textAlign: TextAlign.center,
+          ),
+          if (p != null) ...[
+            const SizedBox(height: 16),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(value: pct, minHeight: 6),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '${formatBytes(p.totalBytesTransferred)} / ${formatBytes(p.totalBytes)} '
+              '(${(pct * 100).toInt()}%) was sent before disconnection',
+              style: TextStyle(
+                fontSize: 12,
+                color: cs.onSurface.withValues(alpha: 0.5),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          // Show files with status
+          ..._files.asMap().entries.map((entry) {
+            final i = entry.key;
+            final file = entry.value;
+            final wasCompleted = p != null && i < p.fileIndex;
+            final wasInProgress = p != null && i == p.fileIndex;
+
+            return Card(
+              margin: const EdgeInsets.symmetric(vertical: 3),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    if (wasCompleted)
+                      Icon(Icons.check_circle, size: 16, color: cs.primary)
+                    else if (wasInProgress)
+                      Icon(Icons.error_outline, size: 16, color: cs.error)
+                    else
+                      Icon(
+                        Icons.circle_outlined,
+                        size: 16,
+                        color: cs.onSurface.withValues(alpha: 0.2),
+                      ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        file.name,
+                        style: const TextStyle(fontSize: 13),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Text(
+                      wasCompleted
+                          ? 'Sent'
+                          : wasInProgress
+                              ? 'Interrupted'
+                              : formatBytes(file.size),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: wasCompleted
+                            ? cs.primary
+                            : wasInProgress
+                                ? cs.error
+                                : cs.onSurface.withValues(alpha: 0.4),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+          const SizedBox(height: 20),
+          FilledButton.icon(
+            onPressed: _handleReconnect,
+            icon: const Icon(Icons.refresh_rounded, size: 18),
+            label: const Text('Reconnect'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () => showTransferLog(context, _log),
+            icon: const Icon(Icons.terminal_rounded, size: 16),
+            label: const Text('View Logs'),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: _handleReset,
+            child: const Text('Start over'),
           ),
         ],
       ),

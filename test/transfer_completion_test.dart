@@ -133,6 +133,6 @@ void main() {
 
     final result = await decryptFrame(receiverKey, transport.frames.single);
     expect(result.type, FrameType.transferFailed);
-    expect(String.fromCharCodes(result.plaintext), contains('verification'));
+    expect(String.fromCharCodes(result.plaintext).toLowerCase(), contains('verification'));
   });
 }

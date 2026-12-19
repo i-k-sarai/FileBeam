@@ -1,6 +1,6 @@
 /// Chunked file transfer over a "send/receive bytes" interface.
 ///
-/// - 16 KB chunks with backpressure.
+/// - 64 KB chunks with backpressure.
 /// - Incremental SHA-256 verification on the receiver side.
 /// - Per-file and total progress, speed, ETA.
 library;
@@ -15,6 +15,8 @@ import 'crypto.dart';
 const chunkSize = 64 * 1024; // 64 KB
 const _bufferedAmountLow = 256 * 1024; // 256 KB threshold
 const _pipelineDepth = 4; // pre-encrypt this many chunks ahead
+const _drainPollMs = 50; // poll bufferedAmount every 50ms
+const _drainTimeoutMs = 30000; // give up after 30s of no drain
 
 // ---------------------------------------------------------------------------
 // Transport Interface
@@ -87,11 +89,14 @@ class FileSender {
   final List<TransferFile> _files;
   final FileManifest _manifest;
   final void Function(TransferProgress) _onProgress;
+  void Function(String message)? onLog;
+  void Function(String error)? onError;
   final _sendCounter = CounterManager();
   bool _cancelled = false;
   int _totalBytes = 0;
   int _totalSent = 0;
   late DateTime _startTime;
+  DateTime _lastProgressTime = DateTime.now();
 
   FileSender({
     required Transport transport,
@@ -126,23 +131,49 @@ class FileSender {
 
   Future<void> sendFiles() async {
     _startTime = DateTime.now();
+    _lastProgressTime = DateTime.now();
     _transport.bufferedAmountLowThreshold = _bufferedAmountLow;
 
     for (var fi = 0; fi < _files.length; fi++) {
       if (_cancelled) break;
-      await _sendFile(fi);
+      onLog?.call(
+        'Starting file ${fi + 1}/${_files.length}: ${_files[fi].name} '
+        '(${formatBytes(_files[fi].size)})',
+      );
+      try {
+        await _sendFile(fi);
+        if (!_cancelled) {
+          onLog?.call('Completed file ${fi + 1}/${_files.length}: ${_files[fi].name}');
+        }
+      } catch (e) {
+        if (_cancelled) break;
+        final msg =
+            'Failed sending ${_files[fi].name} '
+            '(chunk offset $_totalSent/$_totalBytes, '
+            'buffered ${_transport.bufferedAmount}): $e';
+        onLog?.call(msg);
+        onError?.call(msg);
+        return;
+      }
     }
 
     if (!_cancelled) {
-      final frame = await encryptFrame(
-        _keys.senderKey,
-        FrameType.done,
-        0,
-        0,
-        _sendCounter.next(),
-        Uint8List(0),
-      );
-      _transport.send(frame);
+      onLog?.call('All files sent, sending done signal');
+      try {
+        final frame = await encryptFrame(
+          _keys.senderKey,
+          FrameType.done,
+          0,
+          0,
+          _sendCounter.next(),
+          Uint8List(0),
+        );
+        _transport.send(frame);
+      } catch (e) {
+        final msg = 'Failed to send done signal: $e';
+        onLog?.call(msg);
+        onError?.call(msg);
+      }
     }
   }
 
@@ -176,6 +207,7 @@ class FileSender {
   Future<void> _sendFile(int fileIndex) async {
     final file = _files[fileIndex];
     var offset = 0;
+    final totalChunks = (file.size + chunkSize - 1) ~/ chunkSize;
 
     // Pipeline: pre-encrypt chunks ahead while sending
     final pendingFrames = <(Uint8List frame, int chunkLen)>[];
@@ -189,35 +221,53 @@ class FileSender {
           !_cancelled) {
         final end = math.min(encOffset + chunkSize, file.size);
         final chunk = file.slice(encOffset, end);
-        final frame = await encryptFrame(
-          _keys.senderKey,
-          FrameType.fileChunk,
-          fileIndex,
-          encChunkIdx,
-          _sendCounter.next(),
-          chunk,
-        );
-        pendingFrames.add((frame, chunk.length));
+        try {
+          final frame = await encryptFrame(
+            _keys.senderKey,
+            FrameType.fileChunk,
+            fileIndex,
+            encChunkIdx,
+            _sendCounter.next(),
+            chunk,
+          );
+          pendingFrames.add((frame, chunk.length));
+        } catch (e) {
+          throw StateError(
+            'Encryption failed for ${file.name} chunk $encChunkIdx: $e',
+          );
+        }
         encOffset = end;
         encChunkIdx++;
       }
     }
 
     await fillPipeline();
+    var chunksSent = 0;
 
     while (pendingFrames.isNotEmpty && !_cancelled) {
-      // Wait for buffer to drain before sending
-      while (_transport.bufferedAmount > _bufferedAmountLow) {
-        await _waitForDrain();
+      // Wait for buffer to drain before sending (with timeout)
+      if (_transport.bufferedAmount > _bufferedAmountLow) {
+        await _waitForDrain(file.name);
       }
 
       // Send all ready frames that fit in the buffer
       while (pendingFrames.isNotEmpty &&
-          _transport.bufferedAmount <= _bufferedAmountLow) {
+          _transport.bufferedAmount <= _bufferedAmountLow &&
+          !_cancelled) {
         final (frame, chunkLen) = pendingFrames.removeAt(0);
-        _transport.send(frame);
+        try {
+          _transport.send(frame);
+        } catch (e) {
+          throw StateError(
+            'Data channel send failed for ${file.name} '
+            'chunk $chunksSent/$totalChunks '
+            '(buffered: ${_transport.bufferedAmount}): $e',
+          );
+        }
         offset += chunkLen;
         _totalSent += chunkLen;
+        chunksSent++;
+        _lastProgressTime = DateTime.now();
       }
 
       // Report progress
@@ -246,10 +296,36 @@ class FileSender {
     }
   }
 
-  Future<void> _waitForDrain() {
-    final completer = Completer<void>();
-    _transport.onBufferedAmountLow(() => completer.complete());
-    return completer.future;
+  /// Polls bufferedAmount until it drops below threshold.
+  /// Times out after [_drainTimeoutMs] to avoid hanging forever.
+  Future<void> _waitForDrain(String fileName) async {
+    final deadline = DateTime.now().add(
+      const Duration(milliseconds: _drainTimeoutMs),
+    );
+    var logged = false;
+
+    while (_transport.bufferedAmount > _bufferedAmountLow && !_cancelled) {
+      if (DateTime.now().isAfter(deadline)) {
+        throw StateError(
+          'Send buffer did not drain for ${_drainTimeoutMs ~/ 1000}s '
+          'while sending $fileName '
+          '(buffered: ${_transport.bufferedAmount}, '
+          'threshold: $_bufferedAmountLow, '
+          'sent: ${formatBytes(_totalSent)}/${formatBytes(_totalBytes)}). '
+          'The connection may have stalled.',
+        );
+      }
+      if (!logged &&
+          DateTime.now().difference(_lastProgressTime).inSeconds > 5) {
+        onLog?.call(
+          'Waiting for buffer to drain ($fileName): '
+          'buffered=${_transport.bufferedAmount}, '
+          'threshold=$_bufferedAmountLow',
+        );
+        logged = true;
+      }
+      await Future.delayed(const Duration(milliseconds: _drainPollMs));
+    }
   }
 }
 
@@ -299,6 +375,7 @@ class FileReceiver {
   void Function(List<ReceivedFile>)? onVerifiedCb;
   void Function(String)? onErrorCb;
   void Function()? onCancelCb;
+  void Function(String message)? onLog;
 
   FileReceiver({required Transport transport, required DerivedKeys keys})
     : _transport = transport,
@@ -372,7 +449,10 @@ class FileReceiver {
       final result = await decryptFrame(_keys.senderKey, data);
 
       if (!_recvCounter.validate(result.counter)) {
-        const message = 'Replay or reordering detected. Transfer aborted.';
+        final message =
+            'Replay or reordering detected (counter=${result.counter}). '
+            'Transfer aborted.';
+        onLog?.call(message);
         onErrorCb?.call(message);
         await _sendTransferResult(FrameType.transferFailed, message);
         return;
@@ -386,19 +466,29 @@ class FileReceiver {
           _handleChunk(result.fileIndex, result.chunkIndex, result.plaintext);
           break;
         case FrameType.done:
+          onLog?.call(
+            'Received done signal. '
+            'Total received: ${formatBytes(_totalReceived)}/${formatBytes(_totalBytes)}',
+          );
           await _handleDone();
           break;
         case FrameType.transferCompleteConfirm:
+          onLog?.call('Sender confirmed transfer complete');
           if (_completedFiles.isNotEmpty) {
             onVerifiedCb?.call(_completedFiles);
           }
           break;
         case FrameType.cancel:
+          onLog?.call('Sender cancelled');
           _handleRemoteCancel();
           break;
       }
     } catch (e) {
-      onErrorCb?.call('Failed to decrypt message: $e');
+      final msg = 'Failed to decrypt message '
+          '(${data.length} bytes, '
+          'received ${formatBytes(_totalReceived)}/${formatBytes(_totalBytes)}): $e';
+      onLog?.call(msg);
+      onErrorCb?.call(msg);
       try {
         await _sendTransferResult(
           FrameType.transferFailed,
@@ -415,11 +505,24 @@ class FileReceiver {
         .map((e) => FileManifestEntry.fromJson(e as Map<String, dynamic>))
         .toList();
     _totalBytes = _manifest!.fold(0, (sum, f) => sum + f.size);
+    onLog?.call(
+      'Manifest received: ${_manifest!.length} file(s), '
+      'total ${formatBytes(_totalBytes)}',
+    );
+    for (final f in _manifest!) {
+      onLog?.call('  ${f.name} (${formatBytes(f.size)})');
+    }
     onManifestCb?.call(_manifest!);
   }
 
   void _handleChunk(int fileIndex, int chunkIndex, Uint8List plaintext) {
-    if (_manifest == null) return;
+    if (_manifest == null) {
+      onLog?.call(
+        'Received chunk (file=$fileIndex, chunk=$chunkIndex) '
+        'but manifest is null — dropping',
+      );
+      return;
+    }
 
     _fileBuffers.putIfAbsent(fileIndex, () => {});
     _fileBuffers[fileIndex]![chunkIndex] = Uint8List.fromList(plaintext);
@@ -453,9 +556,38 @@ class FileReceiver {
   Future<void> _handleDone() async {
     if (_manifest == null || _manifest!.isEmpty) {
       const message = 'Transfer arrived without a valid file manifest.';
+      onLog?.call(message);
       onErrorCb?.call(message);
       await _sendTransferResult(FrameType.transferFailed, message);
       return;
+    }
+
+    // Log per-file receive completeness before verifying
+    for (var i = 0; i < _manifest!.length; i++) {
+      final entry = _manifest![i];
+      final received = _fileBytesReceived[i] ?? 0;
+      final expectedChunks = (entry.size + chunkSize - 1) ~/ chunkSize;
+      final gotChunks = _fileBuffers[i]?.length ?? 0;
+      onLog?.call(
+        'File $i (${entry.name}): '
+        '${formatBytes(received)}/${formatBytes(entry.size)}, '
+        '$gotChunks/$expectedChunks chunks',
+      );
+      if (received != entry.size) {
+        onLog?.call(
+          '  WARNING: size mismatch — '
+          'expected ${entry.size}, received $received '
+          '(${entry.size - received} bytes missing)',
+        );
+      }
+      if (gotChunks != expectedChunks) {
+        final expectedIndices = List.generate(expectedChunks, (j) => j).toSet();
+        final gotIndices = _fileBuffers[i]?.keys.toSet() ?? {};
+        final missing = expectedIndices.difference(gotIndices).toList()..sort();
+        onLog?.call(
+          '  Missing chunk indices: $missing',
+        );
+      }
     }
 
     try {
@@ -464,17 +596,23 @@ class FileReceiver {
       final receivedFiles = <ReceivedFile>[];
       for (var i = 0; i < total; i++) {
         onVerifyProgressCb?.call(i, total);
+        onLog?.call('Verifying ${_manifest![i].name}...');
         final file = await _assembleAndVerify(i);
         if (file == null) {
-          const message = 'File verification failed on the receiving device.';
+          final message =
+              'Verification failed for ${_manifest![i].name} '
+              '(file ${i + 1}/$total).';
+          onLog?.call(message);
           await _sendTransferResult(FrameType.transferFailed, message);
           return;
         }
+        onLog?.call('Verified ${_manifest![i].name} OK');
         receivedFiles.add(file);
       }
 
       // Signal verification complete
       onVerifyProgressCb?.call(total, total);
+      onLog?.call('All $total file(s) verified successfully');
 
       final lastFileIndex = _manifest!.length - 1;
       onProgressCb?.call(
@@ -496,8 +634,9 @@ class FileReceiver {
       _completedFiles = receivedFiles;
       onAwaitingConfirmationCb?.call();
     } catch (error) {
-      const message = 'The received files could not be saved.';
-      onErrorCb?.call('$message $error');
+      final message = 'The received files could not be saved. $error';
+      onLog?.call(message);
+      onErrorCb?.call(message);
       await _sendTransferResult(FrameType.transferFailed, message);
     }
   }

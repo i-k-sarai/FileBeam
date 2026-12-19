@@ -38,6 +38,7 @@ enum _State {
   done,
   error,
   rejected,
+  connectionLost,
 }
 
 class _SendToFriendScreenState extends State<SendToFriendScreen> {
@@ -238,7 +239,27 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
     if (!mounted ||
         _state == _State.done ||
         _state == _State.error ||
-        _state == _State.rejected) {
+        _state == _State.rejected ||
+        _state == _State.connectionLost) {
+      return;
+    }
+    if (_state == _State.awaitingConfirmation) return;
+
+    if (_state == _State.sending ||
+        _state == _State.ready ||
+        _state == _State.handshake) {
+      _sender?.cancel();
+      _completionTimer?.cancel();
+      _completionTimer = null;
+      WakelockPlus.disable();
+      try { TransferForegroundService.stop(); } catch (_) {}
+      _peer?.close();
+      _peer = null;
+      _peerCreated = false;
+      _sender = null;
+      _keys = null;
+      _log.warn('Connection lost — ready to reconnect');
+      setState(() => _state = _State.connectionLost);
       return;
     }
     _failTransfer('Connection lost before the recipient confirmed the files.');
@@ -314,6 +335,13 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
             }
           },
         );
+        _sender!.onLog = (msg) => _log.info(msg);
+        _sender!.onError = (msg) {
+          _log.error(msg);
+          if (mounted && _state == _State.sending) {
+            _failTransfer(msg);
+          }
+        };
         _log.info('Manifest sent with ${_files.length} file(s)');
         await _sender!.sendManifest();
       } catch (e) {
@@ -428,7 +456,43 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
   }
 
   Future<void> _failTransfer(String reason) async {
-    if (!mounted || _state == _State.done || _state == _State.error) return;
+    if (!mounted ||
+        _state == _State.done ||
+        _state == _State.error ||
+        _state == _State.connectionLost) {
+      return;
+    }
+
+    final isConnectionIssue =
+        reason.contains('buffer did not drain') ||
+        reason.contains('Data channel') ||
+        reason.contains('Connection lost') ||
+        reason.contains('connection may have stalled');
+    final wasSending =
+        _state == _State.sending ||
+        _state == _State.ready ||
+        _state == _State.handshake;
+
+    if (isConnectionIssue && wasSending) {
+      _sender?.cancel();
+      _completionTimer?.cancel();
+      _completionTimer = null;
+      WakelockPlus.disable();
+      try { await TransferForegroundService.stop(); } catch (_) {}
+      if (!mounted) return;
+      _peer?.close();
+      _peer = null;
+      _peerCreated = false;
+      _sender = null;
+      _keys = null;
+      _log.warn('Connection issue: $reason');
+      setState(() {
+        _state = _State.connectionLost;
+        _error = reason;
+      });
+      return;
+    }
+
     _completionTimer?.cancel();
     _completionTimer = null;
     WakelockPlus.disable();
@@ -570,6 +634,18 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
       _progress = null;
       _error = '';
     });
+  }
+
+  void _handleReconnect() {
+    _cleanup();
+    _peerCreated = false;
+    _log.info('Reconnecting with ${_files.length} file(s)...');
+    setState(() {
+      _verificationCode = '';
+      _progress = null;
+      _error = '';
+    });
+    _startSession();
   }
 
   int get _totalSize => _files.fold(0, (s, f) => s + f.size);
@@ -796,6 +872,8 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         );
       case _State.error:
         return _buildErrorResult();
+      case _State.connectionLost:
+        return _buildConnectionLost();
     }
   }
 
@@ -1406,6 +1484,133 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           FilledButton(
             onPressed: () => Navigator.pop(context),
             child: const Text('Done'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConnectionLost() {
+    final cs = Theme.of(context).colorScheme;
+    final p = _progress;
+    final pct = p != null && p.totalBytes > 0
+        ? p.totalBytesTransferred / p.totalBytes
+        : 0.0;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 24),
+      child: Column(
+        children: [
+          Container(
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(
+              color: cs.error.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(22),
+            ),
+            child: Icon(Icons.wifi_off_rounded, color: cs.error, size: 30),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            'Connection lost',
+            style: Theme.of(context).textTheme.titleLarge
+                ?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'The connection to ${widget.friend.displayName} dropped.',
+            style: TextStyle(
+              fontSize: 14,
+              color: cs.onSurface.withValues(alpha: 0.55),
+            ),
+            textAlign: TextAlign.center,
+          ),
+          if (p != null) ...[
+            const SizedBox(height: 16),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(value: pct, minHeight: 6),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '${formatBytes(p.totalBytesTransferred)} / ${formatBytes(p.totalBytes)} '
+              '(${(pct * 100).toInt()}%) was sent before disconnection',
+              style: TextStyle(
+                fontSize: 12,
+                color: cs.onSurface.withValues(alpha: 0.5),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          ..._files.asMap().entries.map((entry) {
+            final i = entry.key;
+            final file = entry.value;
+            final wasCompleted = p != null && i < p.fileIndex;
+            final wasInProgress = p != null && i == p.fileIndex;
+
+            return Card(
+              margin: const EdgeInsets.symmetric(vertical: 3),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    if (wasCompleted)
+                      Icon(Icons.check_circle, size: 16, color: cs.primary)
+                    else if (wasInProgress)
+                      Icon(Icons.error_outline, size: 16, color: cs.error)
+                    else
+                      Icon(
+                        Icons.circle_outlined,
+                        size: 16,
+                        color: cs.onSurface.withValues(alpha: 0.2),
+                      ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        file.name,
+                        style: const TextStyle(fontSize: 13),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Text(
+                      wasCompleted
+                          ? 'Sent'
+                          : wasInProgress
+                              ? 'Interrupted'
+                              : formatBytes(file.size),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: wasCompleted
+                            ? cs.primary
+                            : wasInProgress
+                                ? cs.error
+                                : cs.onSurface.withValues(alpha: 0.4),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+          const SizedBox(height: 20),
+          FilledButton.icon(
+            onPressed: _handleReconnect,
+            icon: const Icon(Icons.refresh_rounded, size: 18),
+            label: const Text('Reconnect'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () => showTransferLog(context, _log),
+            icon: const Icon(Icons.terminal_rounded, size: 16),
+            label: const Text('View Logs'),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: _handleReset,
+            child: const Text('Start over'),
           ),
         ],
       ),
