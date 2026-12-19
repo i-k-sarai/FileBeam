@@ -132,33 +132,30 @@ class HomeScreenState extends State<HomeScreen> {
 
   Future<void> denyTransfer(TransferNotification request) async {
     final sid = request.data?['sid'] as String?;
-    if (sid == null) {
-      AppFeedback.show(
-        context,
-        message: 'This transfer request is incomplete.',
-        type: FeedbackType.error,
-      );
-      return;
+
+    // Best-effort: try to update the session status, but don't fail if
+    // the session document is already gone (expired, cleaned up, etc.).
+    if (sid != null) {
+      try {
+        await updateSessionStatus(sid, 'rejected');
+      } catch (_) {
+        // Session may no longer exist — that's fine.
+      }
     }
 
+    // Always mark the notification as read to remove the card.
     try {
-      await updateSessionStatus(sid, 'rejected');
       await UserService.markNotificationRead(request.id);
-      if (mounted) {
-        AppFeedback.show(
-          context,
-          message: 'Transfer request declined.',
-          type: FeedbackType.info,
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        AppFeedback.show(
-          context,
-          message: 'Could not decline the request. Try again.',
-          type: FeedbackType.error,
-        );
-      }
+    } catch (_) {
+      // Ignore — worst case the card reappears on next refresh.
+    }
+
+    if (mounted) {
+      AppFeedback.show(
+        context,
+        message: 'Transfer request declined.',
+        type: FeedbackType.info,
+      );
     }
   }
 
