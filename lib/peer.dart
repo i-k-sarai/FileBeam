@@ -66,7 +66,7 @@ class PeerManager {
     // Create data channel (sender creates it)
     _dc = await _pc!.createDataChannel(
       _dataChannelLabel,
-      RTCDataChannelInit()..ordered = true,
+      RTCDataChannelInit()..ordered = false,
     );
     _setupDataChannelListeners(_dc!);
 

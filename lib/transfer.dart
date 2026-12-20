@@ -12,10 +12,10 @@ import 'dart:typed_data';
 
 import 'crypto.dart';
 
-const chunkSize = 64 * 1024; // 64 KB
-const _bufferedAmountLow = 256 * 1024; // 256 KB threshold
-const _pipelineDepth = 4; // pre-encrypt this many chunks ahead
-const _drainPollMs = 50; // poll bufferedAmount every 50ms
+const chunkSize = 256 * 1024; // 256 KB — max safe size for WebRTC SCTP
+const _bufferedAmountLow = 1024 * 1024; // 1 MB — keep the network pipe full
+const _pipelineDepth = 8; // pre-encrypt this many chunks ahead
+const _drainPollMs = 10; // poll bufferedAmount every 10ms
 const _drainTimeoutMs = 30000; // give up after 30s of no drain
 
 // ---------------------------------------------------------------------------
