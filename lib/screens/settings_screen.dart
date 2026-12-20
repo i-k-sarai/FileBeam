@@ -1,10 +1,14 @@
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../services/auth_service.dart';
 import '../services/app_feedback.dart';
+import '../services/feature_flags.dart';
 import '../services/history_service.dart';
 import '../services/user_service.dart';
 import 'auth_screen.dart';
+import 'vault_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   final ThemeMode themeMode;
@@ -25,6 +29,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _biometricAvailable = false;
   bool _biometricEnabled = false;
   String _biometricLabel = 'Biometric unlock';
+  bool _notificationsEnabled = false;
 
   @override
   void initState() {
@@ -37,13 +42,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final bioAvailable = await AuthService.isBiometricAvailable();
     final bioEnabled = await AuthService.isBiometricEnabled();
     final bioLabel = await AuthService.getBiometricLabel();
+
+    var notifEnabled = false;
+    try {
+      final settings =
+          await FirebaseMessaging.instance.getNotificationSettings();
+      notifEnabled =
+          settings.authorizationStatus == AuthorizationStatus.authorized ||
+          settings.authorizationStatus == AuthorizationStatus.provisional;
+    } catch (_) {}
+
+    // Refresh remote config to pick up latest feature flags.
+    await FeatureFlags.refresh();
+
     if (!mounted) return;
     setState(() {
       _passwordSet = passwordSet;
       _biometricAvailable = bioAvailable;
       _biometricEnabled = bioEnabled;
       _biometricLabel = bioLabel;
+      _notificationsEnabled = notifEnabled;
     });
+  }
+
+  Future<void> _handleNotificationToggle() async {
+    if (_notificationsEnabled) {
+      // Already enabled — open system settings so user can disable manually
+      await openAppSettings();
+      // Re-check status when user comes back
+      Future.delayed(const Duration(seconds: 1), _loadSettings);
+    } else {
+      // Try requesting permission first
+      final settings = await FirebaseMessaging.instance.requestPermission();
+      if (settings.authorizationStatus == AuthorizationStatus.authorized ||
+          settings.authorizationStatus == AuthorizationStatus.provisional) {
+        setState(() => _notificationsEnabled = true);
+        if (mounted) {
+          AppFeedback.show(
+            context,
+            message: 'Notifications enabled.',
+            type: FeedbackType.success,
+          );
+        }
+      } else {
+        // Permission denied — send to system settings
+        await openAppSettings();
+        Future.delayed(const Duration(seconds: 1), _loadSettings);
+      }
+    }
   }
 
   Future<void> _showSetPasswordDialog() async {
@@ -537,6 +583,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         const SizedBox(height: 22),
+        _sectionHeader('Notifications', cs),
+        Card(
+          child: _tile(
+            cs: cs,
+            icon: _notificationsEnabled
+                ? Icons.notifications_active_outlined
+                : Icons.notifications_off_outlined,
+            title: _notificationsEnabled
+                ? 'Notifications enabled'
+                : 'Enable notifications',
+            subtitle: _notificationsEnabled
+                ? 'Receiving transfer and friend request alerts'
+                : 'Get notified about transfers and friend requests',
+            onTap: _handleNotificationToggle,
+          ),
+        ),
+        const SizedBox(height: 22),
         _sectionHeader('Security', cs),
         Card(
           child: Column(
@@ -577,6 +640,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
         ),
+        if (FeatureFlags.isVaultEnabled) ...[
+          const SizedBox(height: 22),
+          _sectionHeader('Vault', cs),
+          Card(
+            child: _tile(
+              cs: cs,
+              icon: Icons.shield_rounded,
+              title: 'Vault',
+              subtitle: 'Access your hidden files',
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const VaultScreen()),
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 22),
         _sectionHeader('Account', cs),
         Card(

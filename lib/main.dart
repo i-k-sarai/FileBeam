@@ -11,8 +11,10 @@ import 'screens/home_screen.dart';
 import 'screens/lock_screen.dart';
 import 'screens/receiver_screen.dart';
 import 'services/auth_service.dart';
+import 'services/feature_flags.dart';
 import 'services/local_notification_service.dart';
 import 'services/user_service.dart';
+import 'services/vault_database.dart';
 
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
@@ -22,6 +24,8 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await FirebaseService.initialize();
+  await FeatureFlags.initialize();
+  await VaultDatabase.initialize();
 
   // Set up FCM + local notifications
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
