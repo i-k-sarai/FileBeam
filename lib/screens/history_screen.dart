@@ -5,7 +5,9 @@ import 'package:open_file/open_file.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../services/app_feedback.dart';
+import '../services/feature_flags.dart';
 import '../services/history_service.dart';
+import '../services/vault_service.dart';
 import '../transfer.dart';
 
 class HistoryScreen extends StatefulWidget {
@@ -75,6 +77,91 @@ class HistoryScreenState extends State<HistoryScreen> {
         type: FeedbackType.info,
       );
     }
+  }
+
+  Future<void> _moveToVault(TransferRecord record) async {
+    if (record.filePath == null || !record.fileExists) {
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: 'File not available to move.',
+          type: FeedbackType.error,
+        );
+      }
+      return;
+    }
+
+    final item = await VaultService.moveToVault(
+      historyId: record.id,
+      fileName: record.fileName,
+      fileSize: record.fileSize,
+      direction: record.direction,
+      originalTimestamp: record.timestamp,
+      sourcePath: record.filePath!,
+    );
+
+    if (item != null) {
+      // Remove from history since the file has been moved
+      await HistoryService.deleteRecord(record.id);
+      await reload();
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: '${record.fileName} moved to vault.',
+          type: FeedbackType.success,
+        );
+      }
+    }
+  }
+
+  void _showItemActions(TransferRecord record) {
+    final cs = Theme.of(context).colorScheme;
+    final vaultEnabled = FeatureFlags.isVaultEnabled;
+
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.open_in_new_rounded),
+                title: const Text('Open'),
+                enabled: record.fileExists,
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _openFile(record);
+                },
+              ),
+              if (vaultEnabled && record.fileExists)
+                ListTile(
+                  leading: Icon(Icons.shield_rounded, color: cs.primary),
+                  title: const Text('Move to vault'),
+                  subtitle: const Text('Hide this file in your vault'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _moveToVault(record);
+                  },
+                ),
+              ListTile(
+                leading: Icon(Icons.delete_outline, color: cs.error),
+                title: Text(
+                  'Delete',
+                  style: TextStyle(color: cs.error),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _deleteRecord(record);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _showFileUnavailable(TransferRecord record) {
@@ -309,6 +396,7 @@ class HistoryScreenState extends State<HistoryScreen> {
               onTap: hasFile
                   ? () => _openFile(record)
                   : () => _showFileUnavailable(record),
+              onLongPress: () => _showItemActions(record),
             ),
           ),
         );

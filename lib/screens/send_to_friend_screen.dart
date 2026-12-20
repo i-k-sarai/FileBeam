@@ -187,7 +187,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
 
   Future<void> _pickFromGallery() async {
     final picker = ImagePicker();
-    final images = await picker.pickMultiImage();
+    final images = await picker.pickMultipleMedia();
     if (images.isEmpty) return;
 
     final files = <TransferFile>[];

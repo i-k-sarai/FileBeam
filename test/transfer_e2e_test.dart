@@ -281,4 +281,70 @@ void main() {
     },
     timeout: const Timeout(Duration(minutes: 10)),
   );
+
+  test(
+    'transfers many files of mixed sizes end-to-end',
+    () async {
+      final senderKey = SecretKey(List<int>.filled(32, 0x55));
+      final receiverKey = SecretKey(List<int>.filled(32, 0x66));
+      final keys = DerivedKeys(
+        senderKey: senderKey,
+        receiverKey: receiverKey,
+        verificationCode: 'MMFFSS',
+      );
+
+      // 10 files: tiny (10KB), small (500KB), and medium (1-10MB)
+      final fileSizes = [
+        10 * 1024,        // 10 KB
+        500 * 1024,       // 500 KB
+        1 * 1024 * 1024,  // 1 MB
+        2 * 1024 * 1024,  // 2 MB
+        3 * 1024 * 1024,  // 3 MB
+        4 * 1024 * 1024,  // 4 MB
+        5 * 1024 * 1024,  // 5 MB
+        7 * 1024 * 1024,  // 7 MB
+        8 * 1024 * 1024,  // 8 MB
+        10 * 1024 * 1024, // 10 MB
+      ];
+      final files = <TransferFile>[];
+      final manifest = <FileManifestEntry>[];
+
+      for (var i = 0; i < fileSizes.length; i++) {
+        final data = _generateFileData(i + 100, fileSizes[i]);
+        final hash = await computeFileHash(data);
+        files.add(TransferFile(
+          name: 'mixed_${i}_${fileSizes[i] ~/ 1024}kb.bin',
+          size: data.length,
+          type: 'application/octet-stream',
+          data: data,
+        ));
+        manifest.add(FileManifestEntry(
+          name: files.last.name,
+          size: data.length,
+          type: 'application/octet-stream',
+          hash: hash,
+        ));
+      }
+
+      final received = await _runTransfer(
+        files: files,
+        manifest: manifest,
+        keys: keys,
+      );
+
+      expect(received.length, fileSizes.length);
+      for (var i = 0; i < received.length; i++) {
+        expect(received[i].name, files[i].name,
+            reason: 'File $i name mismatch');
+        expect(received[i].size, files[i].size,
+            reason: 'File $i size mismatch');
+        expect(received[i].data.length, files[i].size,
+            reason: 'File $i data length mismatch');
+        expect(received[i].hash, manifest[i].hash,
+            reason: 'File $i hash mismatch');
+      }
+    },
+    timeout: const Timeout(Duration(minutes: 5)),
+  );
+
 }
