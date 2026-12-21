@@ -12,7 +12,9 @@ import 'dart:typed_data';
 
 import 'crypto.dart';
 
-const chunkSize = 256 * 1024; // 256 KB — max safe size for WebRTC SCTP
+// Keep the encrypted frame below WebRTC SCTP's 256 KiB message limit.
+// encryptFrame adds framing/authentication bytes to each plaintext chunk.
+const chunkSize = 240 * 1024;
 const _bufferedAmountLow = 1024 * 1024; // 1 MB — keep the network pipe full
 const _pipelineDepth = 8; // pre-encrypt this many chunks ahead
 const _drainPollMs = 10; // poll bufferedAmount every 10ms
