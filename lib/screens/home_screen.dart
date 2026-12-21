@@ -14,6 +14,7 @@ import 'sender_screen.dart';
 import 'settings_screen.dart';
 import '../signaling.dart';
 import '../services/app_feedback.dart';
+import '../widgets/apple_back_button.dart';
 
 class HomeScreen extends StatefulWidget {
   final ThemeMode themeMode;
@@ -208,6 +209,7 @@ class HomeScreenState extends State<HomeScreen> {
 
     return Scaffold(
       appBar: AppBar(
+        leading: fileBeamBackButton(context),
         title: Row(
           children: [
             Icon(Icons.bolt_rounded, color: cs.primary, size: 25),

@@ -9,6 +9,7 @@ import '../services/feature_flags.dart';
 import '../services/history_service.dart';
 import '../services/vault_service.dart';
 import '../transfer.dart';
+import '../widgets/media_viewer.dart';
 
 class HistoryScreen extends StatefulWidget {
   const HistoryScreen({super.key});
@@ -52,6 +53,18 @@ class HistoryScreenState extends State<HistoryScreen> {
     }
 
     try {
+      if (MediaViewerScreen.canPreview(record.fileName)) {
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MediaViewerScreen(
+              filePath: record.filePath!,
+              fileName: record.fileName,
+            ),
+          ),
+        );
+        return;
+      }
       final result = await OpenFile.open(record.filePath!);
       if (result.type != ResultType.done && mounted) {
         await SharePlus.instance.share(
@@ -79,20 +92,19 @@ class HistoryScreenState extends State<HistoryScreen> {
     }
   }
 
-  Future<void> _moveToVault(TransferRecord record) async {
+  Future<void> _copyToVault(TransferRecord record) async {
     if (record.filePath == null || !record.fileExists) {
       if (mounted) {
         AppFeedback.show(
           context,
-          message: 'File not available to move.',
+          message: 'File not available to copy.',
           type: FeedbackType.error,
         );
       }
       return;
     }
 
-    final item = await VaultService.moveToVault(
-      historyId: record.id,
+    final item = await VaultService.copyToVault(
       fileName: record.fileName,
       fileSize: record.fileSize,
       direction: record.direction,
@@ -101,13 +113,10 @@ class HistoryScreenState extends State<HistoryScreen> {
     );
 
     if (item != null) {
-      // Remove from history since the file has been moved
-      await HistoryService.deleteRecord(record.id);
-      await reload();
       if (mounted) {
         AppFeedback.show(
           context,
-          message: '${record.fileName} moved to vault.',
+          message: '${record.fileName} copied to vault.',
           type: FeedbackType.success,
         );
       }
@@ -139,19 +148,16 @@ class HistoryScreenState extends State<HistoryScreen> {
               if (vaultEnabled && record.fileExists)
                 ListTile(
                   leading: Icon(Icons.shield_rounded, color: cs.primary),
-                  title: const Text('Move to vault'),
-                  subtitle: const Text('Hide this file in your vault'),
+                  title: const Text('Copy to vault'),
+                  subtitle: const Text('Keep the original in transfer history'),
                   onTap: () {
                     Navigator.pop(ctx);
-                    _moveToVault(record);
+                    _copyToVault(record);
                   },
                 ),
               ListTile(
                 leading: Icon(Icons.delete_outline, color: cs.error),
-                title: Text(
-                  'Delete',
-                  style: TextStyle(color: cs.error),
-                ),
+                title: Text('Delete', style: TextStyle(color: cs.error)),
                 onTap: () {
                   Navigator.pop(ctx);
                   _deleteRecord(record);
@@ -322,81 +328,91 @@ class HistoryScreenState extends State<HistoryScreen> {
         final isSent = record.direction == 'sent';
         final hasFile = record.fileExists;
 
-        return Dismissible(
-          key: Key(record.id),
-          direction: DismissDirection.endToStart,
-          background: Container(
-            alignment: Alignment.centerRight,
-            padding: const EdgeInsets.only(right: 20),
-            color: cs.error,
-            child: Icon(Icons.delete, color: cs.onError),
-          ),
-          onDismissed: (_) => _deleteRecord(record),
-          child: Card(
-            margin: const EdgeInsets.only(bottom: 10),
-            clipBehavior: Clip.antiAlias,
-            child: ListTile(
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 15,
-                vertical: 7,
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Dismissible(
+            key: Key(record.id),
+            direction: DismissDirection.endToStart,
+            background: Container(
+              decoration: BoxDecoration(
+                color: cs.error,
+                borderRadius: BorderRadius.circular(24),
               ),
-              leading: Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: (isSent ? cs.tertiary : cs.primary).withValues(
-                    alpha: 0.14,
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 20),
+                  child: Icon(Icons.delete, color: cs.onError),
+                ),
+              ),
+            ),
+            onDismissed: (_) => _deleteRecord(record),
+            child: Card(
+              margin: EdgeInsets.zero,
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 15,
+                  vertical: 7,
+                ),
+                leading: Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    color: (isSent ? cs.tertiary : cs.primary).withValues(
+                      alpha: 0.14,
+                    ),
+                    borderRadius: BorderRadius.circular(16),
                   ),
-                  borderRadius: BorderRadius.circular(16),
+                  child: Icon(
+                    _fileIcon(record.fileName),
+                    color: isSent ? cs.tertiary : cs.primary,
+                    size: 23,
+                  ),
                 ),
-                child: Icon(
-                  _fileIcon(record.fileName),
-                  color: isSent ? cs.tertiary : cs.primary,
-                  size: 23,
+                title: Text(
+                  record.fileName,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  overflow: TextOverflow.ellipsis,
                 ),
-              ),
-              title: Text(
-                record.fileName,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                ),
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Row(
-                  children: [
-                    Icon(
-                      isSent ? Icons.arrow_upward : Icons.arrow_downward,
-                      size: 12,
-                      color: isSent ? cs.tertiary : cs.primary,
-                    ),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        '${isSent ? "Sent" : "Received"} · ${formatBytes(record.fileSize)} · ${_formatDate(record.timestamp)}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: cs.onSurface.withValues(alpha: 0.56),
-                        ),
-                        overflow: TextOverflow.ellipsis,
+                subtitle: Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Row(
+                    children: [
+                      Icon(
+                        isSent ? Icons.arrow_upward : Icons.arrow_downward,
+                        size: 12,
+                        color: isSent ? cs.tertiary : cs.primary,
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          '${isSent ? "Sent" : "Received"} · ${formatBytes(record.fileSize)} · ${_formatDate(record.timestamp)}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurface.withValues(alpha: 0.56),
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
+                trailing: Icon(
+                  hasFile ? Icons.open_in_new_rounded : Icons.info_outline,
+                  size: 19,
+                  color: hasFile
+                      ? cs.primary
+                      : cs.onSurface.withValues(alpha: 0.3),
+                ),
+                onTap: hasFile
+                    ? () => _openFile(record)
+                    : () => _showFileUnavailable(record),
+                onLongPress: () => _showItemActions(record),
               ),
-              trailing: Icon(
-                hasFile ? Icons.open_in_new_rounded : Icons.info_outline,
-                size: 19,
-                color: hasFile
-                    ? cs.primary
-                    : cs.onSurface.withValues(alpha: 0.3),
-              ),
-              onTap: hasFile
-                  ? () => _openFile(record)
-                  : () => _showFileUnavailable(record),
-              onLongPress: () => _showItemActions(record),
             ),
           ),
         );

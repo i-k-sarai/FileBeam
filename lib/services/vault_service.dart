@@ -88,9 +88,19 @@ class VaultService {
 
   static Future<List<VaultItem>> getItems() => _db.getAllItems();
 
-  /// Move a file from history into the vault (encrypts on disk).
-  static Future<VaultItem?> moveToVault({
-    required String historyId,
+  /// Removes all encrypted vault files and their item records. Keeps the vault
+  /// password configuration so the user can continue using the empty vault.
+  static Future<void> clearItems() async {
+    final items = await _db.getAllItems();
+    for (final item in items) {
+      final file = File(item.vaultPath);
+      if (await file.exists()) await file.delete();
+    }
+    await _db.deleteAllItems();
+  }
+
+  /// Copy a history file into the encrypted vault, preserving the original.
+  static Future<VaultItem?> copyToVault({
     required String fileName,
     required int fileSize,
     required String direction,
@@ -121,27 +131,25 @@ class VaultService {
     final encryptedBytes = await VaultCrypto.encrypt(plainBytes);
     await File(vaultPath).writeAsBytes(encryptedBytes);
 
-    // Delete original
-    await sourceFile.delete();
-
-    final id = await _db.insertItem(VaultItemsCompanion(
-      fileName: Value(fileName), // store original name for display
-      fileSize: Value(fileSize),
-      direction: Value(direction),
-      originalTimestamp: Value(originalTimestamp),
-      addedToVault: Value(DateTime.now()),
-      vaultPath: Value(vaultPath),
-    ));
+    final id = await _db.insertItem(
+      VaultItemsCompanion(
+        fileName: Value(fileName), // store original name for display
+        fileSize: Value(fileSize),
+        direction: Value(direction),
+        originalTimestamp: Value(originalTimestamp),
+        addedToVault: Value(DateTime.now()),
+        vaultPath: Value(vaultPath),
+      ),
+    );
 
     final items = await _db.getAllItems();
     return items.firstWhere((item) => item.id == id);
   }
 
-  /// Import a file from the device gallery into the vault (encrypts on disk).
+  /// Copy a file from the device gallery into the vault (encrypts on disk).
   static Future<VaultItem?> importFile({
     required String fileName,
     required String sourcePath,
-    bool deleteOriginal = false,
   }) async {
     final sourceFile = File(sourcePath);
     if (!sourceFile.existsSync()) return null;
@@ -167,22 +175,16 @@ class VaultService {
     final encryptedBytes = await VaultCrypto.encrypt(plainBytes);
     await File(vaultPath).writeAsBytes(encryptedBytes);
 
-    if (deleteOriginal) {
-      try {
-        await sourceFile.delete();
-      } catch (_) {
-        // Gallery files may not be deletable directly on some devices
-      }
-    }
-
-    final id = await _db.insertItem(VaultItemsCompanion(
-      fileName: Value(fileName),
-      fileSize: Value(fileSize),
-      direction: const Value('imported'),
-      originalTimestamp: Value(DateTime.now()),
-      addedToVault: Value(DateTime.now()),
-      vaultPath: Value(vaultPath),
-    ));
+    final id = await _db.insertItem(
+      VaultItemsCompanion(
+        fileName: Value(fileName),
+        fileSize: Value(fileSize),
+        direction: const Value('imported'),
+        originalTimestamp: Value(DateTime.now()),
+        addedToVault: Value(DateTime.now()),
+        vaultPath: Value(vaultPath),
+      ),
+    );
 
     final items = await _db.getAllItems();
     return items.firstWhere((item) => item.id == id);

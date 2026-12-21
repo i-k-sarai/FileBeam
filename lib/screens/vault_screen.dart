@@ -12,6 +12,8 @@ import '../services/vault_crypto.dart';
 import '../services/vault_database.dart';
 import '../services/vault_service.dart';
 import '../transfer.dart';
+import '../widgets/media_viewer.dart';
+import '../widgets/apple_back_button.dart';
 
 class VaultScreen extends StatefulWidget {
   const VaultScreen({super.key});
@@ -256,37 +258,6 @@ class _VaultScreenState extends State<VaultScreen> {
   }
 
   Future<void> _importFromGallery() async {
-    final cs = Theme.of(context).colorScheme;
-
-    final deleteOriginal = await showModalBottomSheet<bool>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: Icon(Icons.copy_rounded, color: cs.primary),
-                title: const Text('Copy to vault'),
-                subtitle: const Text('Keep the original in your gallery'),
-                onTap: () => Navigator.pop(ctx, false),
-              ),
-              ListTile(
-                leading: Icon(Icons.drive_file_move_rounded, color: cs.primary),
-                title: const Text('Move to vault'),
-                subtitle: const Text('Remove from gallery after importing'),
-                onTap: () => Navigator.pop(ctx, true),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-
-    if (deleteOriginal == null) return; // dismissed
-
     final picker = ImagePicker();
     final media = await picker.pickMultipleMedia();
     if (media.isEmpty) return;
@@ -296,7 +267,6 @@ class _VaultScreenState extends State<VaultScreen> {
       final result = await VaultService.importFile(
         fileName: xfile.name,
         sourcePath: xfile.path,
-        deleteOriginal: deleteOriginal,
       );
       if (result != null) imported++;
     }
@@ -306,7 +276,7 @@ class _VaultScreenState extends State<VaultScreen> {
       AppFeedback.show(
         context,
         message: '$imported file${imported == 1 ? '' : 's'} '
-            '${deleteOriginal ? 'moved' : 'copied'} to vault.',
+            'copied to vault.',
         type: FeedbackType.success,
       );
     }
@@ -477,6 +447,7 @@ class _VaultScreenState extends State<VaultScreen> {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
+        leading: fileBeamBackButton(context),
         title: Row(
           children: [
             Icon(Icons.shield_rounded, color: cs.primary, size: 22),
@@ -905,22 +876,7 @@ class _VaultImageViewer extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        title: Text(
-          fileName,
-          style: const TextStyle(fontSize: 14, color: Colors.white70),
-          overflow: TextOverflow.ellipsis,
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.share_rounded),
-            onPressed: onShare,
-            tooltip: 'Share',
-          ),
-        ],
-      ),
+      appBar: MediaViewerAppBar(title: fileName, onShare: onShare),
       body: InteractiveViewer(
         minScale: 0.5,
         maxScale: 5.0,
@@ -989,114 +945,15 @@ class _VaultVideoPlayerState extends State<_VaultVideoPlayer> {
     super.dispose();
   }
 
-  String _formatDuration(Duration d) {
-    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    if (d.inHours > 0) {
-      return '${d.inHours}:$m:$s';
-    }
-    return '$m:$s';
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        title: Text(
-          widget.fileName,
-          style: const TextStyle(fontSize: 14, color: Colors.white70),
-          overflow: TextOverflow.ellipsis,
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.share_rounded),
-            onPressed: widget.onShare,
-            tooltip: 'Share',
-          ),
-        ],
-      ),
+      appBar: MediaViewerAppBar(title: widget.fileName, onShare: widget.onShare),
       body: _initialized
-          ? Column(
-              children: [
-                Expanded(
-                  child: Center(
-                    child: AspectRatio(
-                      aspectRatio: _controller.value.aspectRatio,
-                      child: VideoPlayer(_controller),
-                    ),
-                  ),
-                ),
-                // Controls
-                ValueListenableBuilder<VideoPlayerValue>(
-                  valueListenable: _controller,
-                  builder: (_, value, _) => Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SliderTheme(
-                          data: SliderTheme.of(context).copyWith(
-                            trackHeight: 2,
-                            thumbShape: const RoundSliderThumbShape(
-                              enabledThumbRadius: 6,
-                            ),
-                            activeTrackColor: Colors.white,
-                            inactiveTrackColor: Colors.white24,
-                            thumbColor: Colors.white,
-                          ),
-                          child: Slider(
-                            value: value.position.inMilliseconds.toDouble(),
-                            max: value.duration.inMilliseconds
-                                .toDouble()
-                                .clamp(1, double.infinity),
-                            onChanged: (v) {
-                              _controller.seekTo(
-                                Duration(milliseconds: v.toInt()),
-                              );
-                            },
-                          ),
-                        ),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              _formatDuration(value.position),
-                              style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 12,
-                              ),
-                            ),
-                            IconButton(
-                              icon: Icon(
-                                value.isPlaying
-                                    ? Icons.pause_rounded
-                                    : Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: 32,
-                              ),
-                              onPressed: () {
-                                value.isPlaying
-                                    ? _controller.pause()
-                                    : _controller.play();
-                              },
-                            ),
-                            Text(
-                              _formatDuration(value.duration),
-                              style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
+          ? FileBeamVideoStage(
+              controller: _controller,
+              controls: FileBeamVideoControls(controller: _controller),
             )
           : const Center(child: CircularProgressIndicator(color: Colors.white)),
     );
