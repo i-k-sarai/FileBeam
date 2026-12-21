@@ -422,9 +422,26 @@ class CounterManager {
 // ---------------------------------------------------------------------------
 
 final _sha256 = Sha256();
+const _largeFileHashThreshold = 64 * 1024 * 1024;
+const _hashSliceSize = 4 * 1024 * 1024;
 
 Future<String> computeFileHash(Uint8List data) async {
-  // Offload to an isolate for files > 256 KB to avoid UI jank.
+  // Spawning an isolate copies ordinary typed data. For very large files that
+  // copy can exceed iOS's memory limit, so hash in bounded slices instead.
+  if (data.length > _largeFileHashThreshold) {
+    final sink = _sha256.toSync().newHashSink();
+    for (var offset = 0; offset < data.length; offset += _hashSliceSize) {
+      final end = min(offset + _hashSliceSize, data.length);
+      sink.addSlice(data, offset, end, false);
+      // Yield periodically so a large hash doesn't monopolize the UI isolate.
+      await Future<void>.delayed(Duration.zero);
+    }
+    sink.close();
+    final hash = await sink.hash();
+    return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  // Offload medium files to an isolate to avoid UI jank.
   if (data.length > 256 * 1024) {
     return compute(_computeFileHashIsolate, data);
   }

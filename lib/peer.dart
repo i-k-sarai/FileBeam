@@ -19,6 +19,7 @@ typedef DataChannelCallback = void Function();
 typedef DataChannelMessageCallback = void Function(Uint8List data);
 typedef ConnectionFailedCallback = void Function(String reason);
 typedef ConnectionStateCallback = void Function(RTCPeerConnectionState state);
+typedef DiagnosticCallback = void Function(String message);
 
 class PeerCallbacks {
   final DataChannelCallback onDataChannelOpen;
@@ -26,6 +27,7 @@ class PeerCallbacks {
   final DataChannelMessageCallback onDataChannelMessage;
   final ConnectionFailedCallback onConnectionFailed;
   final ConnectionStateCallback onConnectionStateChange;
+  final DiagnosticCallback onDiagnostic;
 
   PeerCallbacks({
     required this.onDataChannelOpen,
@@ -33,6 +35,7 @@ class PeerCallbacks {
     required this.onDataChannelMessage,
     required this.onConnectionFailed,
     required this.onConnectionStateChange,
+    required this.onDiagnostic,
   });
 }
 
@@ -46,6 +49,9 @@ class PeerManager {
   Timer? _iceFlushTimer;
   bool _closed = false;
   bool _statsRecorded = false;
+  bool _failureReported = false;
+  RTCPeerConnectionState? _peerState;
+  RTCIceConnectionState? _iceState;
 
   final String sid;
   final String uid;
@@ -73,10 +79,7 @@ class PeerManager {
     // Create offer
     final offer = await _pc!.createOffer();
     await _pc!.setLocalDescription(offer);
-    await updateSessionOffer(sid, {
-      'type': offer.type,
-      'sdp': offer.sdp,
-    });
+    await updateSessionOffer(sid, {'type': offer.type, 'sdp': offer.sdp});
 
     _listenForSignaling();
     _startConnectionTimeout();
@@ -98,20 +101,17 @@ class PeerManager {
     );
     final answer = await _pc!.createAnswer();
     await _pc!.setLocalDescription(answer);
-    await updateSessionAnswer(sid, {
-      'type': answer.type,
-      'sdp': answer.sdp,
-    });
+    await updateSessionAnswer(sid, {'type': answer.type, 'sdp': answer.sdp});
 
     _listenForSignaling();
     _startConnectionTimeout();
   }
 
-  void send(Uint8List data) {
+  Future<void> send(Uint8List data) async {
     if (_dc == null || _dc!.state != RTCDataChannelState.RTCDataChannelOpen) {
       throw StateError('Data channel not open');
     }
-    _dc!.send(RTCDataChannelMessage.fromBinary(data));
+    await _dc!.send(RTCDataChannelMessage.fromBinary(data));
   }
 
   int get bufferedAmount => _dc?.bufferedAmount ?? 0;
@@ -156,20 +156,32 @@ class PeerManager {
 
     _pc!.onConnectionState = (state) {
       if (_closed) return;
+      _peerState = state;
       callbacks.onConnectionStateChange(state);
+      callbacks.onDiagnostic('Peer connection state: ${state.name}');
 
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         _timeout?.cancel();
         _timeout = null;
         _recordStats(true);
-      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
-          state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
         _recordStats(false);
-        if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-          callbacks.onConnectionFailed(
-            "Couldn't connect directly. This can happen on some home broadband or mobile networks. Try switching networks (Wi-Fi/mobile data) and retry.",
-          );
-        }
+        _reportConnectionFailure('WebRTC peer connection entered failed state.');
+      } else if (state ==
+          RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+        callbacks.onDiagnostic(
+          'Peer connection disconnected; waiting for ICE to recover.',
+        );
+      }
+    };
+
+    _pc!.onIceConnectionState = (state) {
+      if (_closed) return;
+      _iceState = state;
+      callbacks.onDiagnostic('ICE connection state: ${state.name}');
+      if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        _recordStats(false);
+        _reportConnectionFailure('ICE connection entered failed state.');
       }
     };
   }
@@ -178,9 +190,11 @@ class PeerManager {
     dc.onDataChannelState = (state) {
       if (_closed) return;
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
+        callbacks.onDiagnostic('Data channel state: open');
         callbacks.onDataChannelOpen();
       } else if (state == RTCDataChannelState.RTCDataChannelClosing ||
           state == RTCDataChannelState.RTCDataChannelClosed) {
+        callbacks.onDiagnostic('Data channel state: ${state.name}');
         callbacks.onDataChannelClose();
       }
     };
@@ -200,7 +214,10 @@ class PeerManager {
   void _bufferIceCandidate(Map<String, dynamic> candidate) {
     _iceCandidateBuffer.add(candidate);
     _iceFlushTimer?.cancel();
-    _iceFlushTimer = Timer(const Duration(milliseconds: 100), _flushIceCandidates);
+    _iceFlushTimer = Timer(
+      const Duration(milliseconds: 100),
+      _flushIceCandidates,
+    );
   }
 
   Future<void> _flushIceCandidates() async {
@@ -210,7 +227,7 @@ class PeerManager {
       try {
         await addCandidate(sid, role, uid, candidate);
       } catch (e) {
-        // best effort
+        callbacks.onDiagnostic('Failed to publish local ICE candidate: $e');
       }
     }
   }
@@ -220,18 +237,24 @@ class PeerManager {
     _sessionSub = onSessionChange(sid, (data) async {
       if (data == null || _pc == null || _closed) return;
 
-      if (role == 'sender' && data.answer != null && await _pc!.getRemoteDescription() == null) {
-        try {
+      try {
+        if (role == 'sender' &&
+            data.answer != null &&
+            await _pc!.getRemoteDescription() == null) {
           await _pc!.setRemoteDescription(
             RTCSessionDescription(
               data.answer!['sdp'] as String?,
               data.answer!['type'] as String?,
             ),
           );
-        } catch (e) {
-          // ignore
         }
+      } catch (e) {
+        callbacks.onDiagnostic('Failed to apply remote SDP answer: $e');
+        _reportConnectionFailure('Failed while applying the remote SDP answer: $e');
       }
+    }, onError: (error, stackTrace) {
+      callbacks.onDiagnostic('Firestore session listener failed: $error');
+      _reportConnectionFailure('Signaling session listener failed: $error');
     });
 
     // Listen for ICE candidates
@@ -240,14 +263,19 @@ class PeerManager {
       if (candidateDoc.from == role) return;
 
       try {
-        await _pc!.addCandidate(RTCIceCandidate(
-          candidateDoc.data['candidate'] as String?,
-          candidateDoc.data['sdpMid'] as String?,
-          candidateDoc.data['sdpMLineIndex'] as int?,
-        ));
+        await _pc!.addCandidate(
+          RTCIceCandidate(
+            candidateDoc.data['candidate'] as String?,
+            candidateDoc.data['sdpMid'] as String?,
+            candidateDoc.data['sdpMLineIndex'] as int?,
+          ),
+        );
       } catch (e) {
-        // ignore
+        callbacks.onDiagnostic('Failed to apply remote ICE candidate: $e');
       }
+    }, onError: (error, stackTrace) {
+      callbacks.onDiagnostic('Firestore ICE candidate listener failed: $error');
+      _reportConnectionFailure('ICE signaling listener failed: $error');
     });
   }
 
@@ -255,10 +283,52 @@ class PeerManager {
     _timeout = Timer(const Duration(milliseconds: _connectionTimeoutMs), () {
       if (_closed) return;
       _recordStats(false);
-      callbacks.onConnectionFailed(
-        "Couldn't connect directly. This can happen on some home broadband or mobile networks. Try switching networks (Wi-Fi/mobile data) and retry.",
+      _reportConnectionFailure(
+        'Connection timed out after ${_connectionTimeoutMs ~/ 1000} seconds.',
       );
     });
+  }
+
+  void _reportConnectionFailure(String cause) {
+    if (_closed || _failureReported) return;
+    _failureReported = true;
+    unawaited(_deliverConnectionFailure(cause));
+  }
+
+  Future<void> _deliverConnectionFailure(String cause) async {
+    final details = await _connectionDiagnostics();
+    if (_closed) return;
+    callbacks.onConnectionFailed('$cause $details');
+  }
+
+  Future<String> _connectionDiagnostics() async {
+    final stateSummary =
+        'Peer state: ${_peerState?.name ?? 'unknown'}; '
+        'ICE state: ${_iceState?.name ?? 'unknown'}.';
+    if (_pc == null) return stateSummary;
+
+    try {
+      final stats = await _pc!.getStats();
+      final pairs = stats.where((report) => report.type == 'candidate-pair');
+      final summaries = <String>[];
+      for (final pair in pairs) {
+        final values = pair.values;
+        summaries.add(
+          'pair=${values['state'] ?? 'unknown'}, '
+          'local=${values['localCandidateType'] ?? 'unknown'}, '
+          'remote=${values['remoteCandidateType'] ?? 'unknown'}, '
+          'requests=${values['requestsSent'] ?? '?'}, '
+          'responses=${values['responsesReceived'] ?? '?'}, '
+          'bytesSent=${values['bytesSent'] ?? '?'}, '
+          'bytesReceived=${values['bytesReceived'] ?? '?'}',
+        );
+      }
+      return summaries.isEmpty
+          ? '$stateSummary No ICE candidate-pair stats were available.'
+          : '$stateSummary ICE candidate pairs: ${summaries.join('; ')}';
+    } catch (error) {
+      return '$stateSummary Could not read ICE stats: $error';
+    }
   }
 
   Future<void> _recordStats(bool success) async {
@@ -274,7 +344,8 @@ class PeerManager {
         if (report.type == 'candidate-pair') {
           final values = report.values;
           if (values['state'] == 'succeeded') {
-            candidateType = (values['localCandidateType'] as String?) ?? 'unknown';
+            candidateType =
+                (values['localCandidateType'] as String?) ?? 'unknown';
             final address = (values['localAddress'] as String?) ?? '';
             ipVersion = address.contains(':') ? 'IPv6' : 'IPv4';
           }

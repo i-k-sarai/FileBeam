@@ -149,6 +149,7 @@ Future<void> addCandidate(
 StreamSubscription<DocumentSnapshot<Map<String, dynamic>>> onSessionChange(
   String sid,
   void Function(SessionDoc?) callback,
+  {void Function(Object error, StackTrace stackTrace)? onError}
 ) {
   final db = FirebaseService.db;
   return db.collection('sessions').doc(sid).snapshots().listen((snap) {
@@ -157,12 +158,13 @@ StreamSubscription<DocumentSnapshot<Map<String, dynamic>>> onSessionChange(
       return;
     }
     callback(SessionDoc.fromMap(snap.data()!));
-  });
+  }, onError: onError);
 }
 
 StreamSubscription<QuerySnapshot<Map<String, dynamic>>> onCandidates(
   String sid,
   void Function(CandidateDoc) callback,
+  {void Function(Object error, StackTrace stackTrace)? onError}
 ) {
   final db = FirebaseService.db;
   return db
@@ -181,7 +183,7 @@ StreamSubscription<QuerySnapshot<Map<String, dynamic>>> onCandidates(
         ));
       }
     }
-  });
+  }, onError: onError);
 }
 
 // --- Cleanup ---

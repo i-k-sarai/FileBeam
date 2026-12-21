@@ -25,7 +25,7 @@ const _drainTimeoutMs = 30000; // give up after 30s of no drain
 // ---------------------------------------------------------------------------
 
 abstract class Transport {
-  void send(Uint8List data);
+  Future<void> send(Uint8List data);
   int get bufferedAmount;
   set bufferedAmountLowThreshold(int value);
   void onBufferedAmountLow(void Function() callback);
@@ -128,7 +128,7 @@ class FileSender {
       _sendCounter.next(),
       data,
     );
-    _transport.send(frame);
+    await _transport.send(frame);
   }
 
   Future<void> sendFiles() async {
@@ -145,7 +145,9 @@ class FileSender {
       try {
         await _sendFile(fi);
         if (!_cancelled) {
-          onLog?.call('Completed file ${fi + 1}/${_files.length}: ${_files[fi].name}');
+          onLog?.call(
+            'Completed file ${fi + 1}/${_files.length}: ${_files[fi].name}',
+          );
         }
       } catch (e) {
         if (_cancelled) break;
@@ -170,7 +172,7 @@ class FileSender {
           _sendCounter.next(),
           Uint8List(0),
         );
-        _transport.send(frame);
+        await _transport.send(frame);
       } catch (e) {
         final msg = 'Failed to send done signal: $e';
         onLog?.call(msg);
@@ -190,7 +192,7 @@ class FileSender {
         _sendCounter.next(),
         Uint8List(0),
       );
-      _transport.send(frame);
+      await _transport.send(frame);
     } catch (_) {}
   }
 
@@ -203,7 +205,7 @@ class FileSender {
       _sendCounter.next(),
       Uint8List(0),
     );
-    _transport.send(frame);
+    await _transport.send(frame);
   }
 
   Future<void> _sendFile(int fileIndex) async {
@@ -258,7 +260,7 @@ class FileSender {
           !_cancelled) {
         final (frame, chunkLen) = pendingFrames.removeAt(0);
         try {
-          _transport.send(frame);
+          await _transport.send(frame);
         } catch (e) {
           throw StateError(
             'Data channel send failed for ${file.name} '
@@ -369,6 +371,7 @@ class FileReceiver {
 
   void Function(FileManifest)? onManifestCb;
   void Function(TransferProgress)? onProgressCb;
+
   /// Called when all chunks have been received and verification begins.
   /// Passes (fileIndex, totalFiles) for each file being verified.
   void Function(int fileIndex, int totalFiles)? onVerifyProgressCb;
@@ -395,7 +398,7 @@ class FileReceiver {
       _sendCounter.next(),
       Uint8List(0),
     );
-    _transport.send(frame);
+    await _transport.send(frame);
   }
 
   Future<void> sendReject() async {
@@ -407,7 +410,7 @@ class FileReceiver {
       _sendCounter.next(),
       Uint8List(0),
     );
-    _transport.send(frame);
+    await _transport.send(frame);
   }
 
   Future<void> _sendTransferResult(int type, [String message = '']) async {
@@ -419,7 +422,7 @@ class FileReceiver {
       _sendCounter.next(),
       Uint8List.fromList(utf8.encode(message)),
     );
-    _transport.send(frame);
+    await _transport.send(frame);
   }
 
   Future<void> sendCancel() async {
@@ -433,7 +436,7 @@ class FileReceiver {
         _sendCounter.next(),
         Uint8List(0),
       );
-      _transport.send(frame);
+      await _transport.send(frame);
     } catch (_) {}
   }
 
@@ -486,7 +489,8 @@ class FileReceiver {
           break;
       }
     } catch (e) {
-      final msg = 'Failed to decrypt message '
+      final msg =
+          'Failed to decrypt message '
           '(${data.length} bytes, '
           'received ${formatBytes(_totalReceived)}/${formatBytes(_totalBytes)}): $e';
       onLog?.call(msg);
@@ -586,9 +590,7 @@ class FileReceiver {
         final expectedIndices = List.generate(expectedChunks, (j) => j).toSet();
         final gotIndices = _fileBuffers[i]?.keys.toSet() ?? {};
         final missing = expectedIndices.difference(gotIndices).toList()..sort();
-        onLog?.call(
-          '  Missing chunk indices: $missing',
-        );
+        onLog?.call('  Missing chunk indices: $missing');
       }
     }
 
@@ -670,7 +672,8 @@ class FileReceiver {
       final receivedIndices = chunkMap.keys.toSet();
       final missing = expectedIndices.difference(receivedIndices).toList()
         ..sort();
-      final extra = receivedIndices.difference(expectedIndices).toList()..sort();
+      final extra = receivedIndices.difference(expectedIndices).toList()
+        ..sort();
 
       // Per-chunk sizes
       final chunkSizes = <String>[];
@@ -682,8 +685,7 @@ class FileReceiver {
       final expectedShort = entry.hash.length > 32
           ? entry.hash.substring(0, 32)
           : entry.hash;
-      final computedShort =
-          hash.length > 32 ? hash.substring(0, 32) : hash;
+      final computedShort = hash.length > 32 ? hash.substring(0, 32) : hash;
 
       final diag = StringBuffer()
         ..writeln('--- INTEGRITY FAILURE ---')
@@ -704,6 +706,10 @@ class FileReceiver {
       onErrorCb?.call(diag.toString());
       return null;
     }
+
+    // The assembled file now owns the verified bytes. Drop the per-chunk
+    // copies before processing the next file to limit peak memory use.
+    _fileBuffers.remove(i);
 
     return ReceivedFile(
       name: entry.name,

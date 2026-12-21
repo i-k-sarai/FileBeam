@@ -5,7 +5,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
@@ -18,6 +17,7 @@ import '../firebase_service.dart';
 import '../services/foreground_service.dart';
 import '../services/history_service.dart';
 import '../services/transfer_log.dart';
+import '../services/gallery_picker.dart';
 import '../services/user_service.dart';
 import '../services/app_feedback.dart';
 import '../signaling.dart';
@@ -62,6 +62,10 @@ class SenderScreen extends StatefulWidget {
 class SenderScreenState extends State<SenderScreen> {
   SenderState _state = SenderState.pickFiles;
   List<TransferFile> _files = [];
+  bool _isPickingFiles = false;
+  int _pickCompleted = 0;
+  int _pickTotal = 0;
+  String _pickCurrentName = '';
   String _shareUrl = '';
   String _verificationCode = '';
   TransferProgress? _progress;
@@ -201,52 +205,103 @@ class SenderScreenState extends State<SenderScreen> {
   }
 
   Future<void> _pickFromStorage() async {
-    final pickedFiles = await FilePicker.pickFiles();
-    if (pickedFiles.isEmpty) return;
-    await _processPickedFiles(pickedFiles);
+    if (_isPickingFiles) return;
+    setState(() {
+      _isPickingFiles = true;
+      _pickCompleted = 0;
+      _pickTotal = 0;
+      _pickCurrentName = '';
+    });
+    try {
+      final pickedFiles = await FilePicker.pickFiles();
+      if (pickedFiles.isEmpty) return;
+      setState(() => _pickTotal = pickedFiles.length);
+      for (final pickedFile in pickedFiles) {
+        if (!mounted) return;
+        setState(() => _pickCurrentName = pickedFile.name);
+        await WidgetsBinding.instance.endOfFrame;
+        final bytes = await pickedFile.readAsBytes();
+        if (!mounted) return;
+        setState(() {
+          _files.add(
+            TransferFile(
+              name: pickedFile.name,
+              size: bytes.length,
+              type: pickedFile.extension ?? '',
+              data: bytes,
+            ),
+          );
+          _pickCompleted++;
+          _pickCurrentName = '';
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: 'Could not prepare selected files: $error',
+          type: FeedbackType.error,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isPickingFiles = false;
+          _pickCurrentName = '';
+        });
+      }
+    }
   }
 
   Future<void> _pickFromGallery() async {
-    final picker = ImagePicker();
-    final images = await picker.pickMultipleMedia();
-    if (images.isEmpty) return;
-
-    final files = <TransferFile>[];
-    for (final xfile in images) {
-      final bytes = await xfile.readAsBytes();
-      final ext = xfile.name.split('.').length > 1
-          ? xfile.name.split('.').last
-          : '';
-      files.add(
-        TransferFile(
-          name: xfile.name,
-          size: bytes.length,
-          type: ext,
-          data: bytes,
-        ),
-      );
-    }
-    if (files.isNotEmpty) {
-      setState(() => _files = [..._files, ...files]);
-    }
-  }
-
-  Future<void> _processPickedFiles(List<PlatformFile> pickedFiles) async {
-    final files = <TransferFile>[];
-    for (final pf in pickedFiles) {
-      final bytes = await pf.readAsBytes();
-      files.add(
-        TransferFile(
-          name: pf.name,
-          size: bytes.length,
-          type: pf.extension ?? '',
-          data: bytes,
-        ),
-      );
-    }
-
-    if (files.isNotEmpty) {
-      setState(() => _files = [..._files, ...files]);
+    if (_isPickingFiles) return;
+    setState(() {
+      _isPickingFiles = true;
+      _pickCompleted = 0;
+      _pickTotal = 0;
+      _pickCurrentName = '';
+    });
+    try {
+      final images = await GalleryPicker.pickMultipleMedia();
+      if (images.isEmpty) return;
+      setState(() => _pickTotal = images.length);
+      for (final image in images) {
+        if (!mounted) return;
+        setState(() => _pickCurrentName = image.name);
+        await WidgetsBinding.instance.endOfFrame;
+        final bytes = await File(image.path).readAsBytes();
+        if (!mounted) return;
+        final ext = image.name.split('.').length > 1
+            ? image.name.split('.').last
+            : '';
+        setState(() {
+          _files.add(
+            TransferFile(
+              name: image.name,
+              size: bytes.length,
+              type: ext,
+              data: bytes,
+            ),
+          );
+          _pickCompleted++;
+          _pickCurrentName = '';
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: 'Could not prepare selected media: $error',
+          type: FeedbackType.error,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isPickingFiles = false;
+          _pickCurrentName = '';
+        });
+      }
     }
   }
 
@@ -271,7 +326,7 @@ class SenderScreenState extends State<SenderScreen> {
     final msg = encodeHandshakeMessage(
       HandshakeMessage(publicKey: pubKeyRaw, hmac: hmac),
     );
-    _peer?.send(msg);
+    await _peer?.send(msg);
   }
 
   void _onDataChannelClose() {
@@ -297,7 +352,9 @@ class SenderScreenState extends State<SenderScreen> {
       _completionTimer?.cancel();
       _completionTimer = null;
       WakelockPlus.disable();
-      try { TransferForegroundService.stop(); } catch (_) {}
+      try {
+        TransferForegroundService.stop();
+      } catch (_) {}
       _peer?.close();
       _peer = null;
       _peerCreated = false;
@@ -343,7 +400,9 @@ class SenderScreenState extends State<SenderScreen> {
           _sid,
         );
         _keys = derived;
-        _log.info('Keys derived, verification code: ${derived.verificationCode}');
+        _log.info(
+          'Keys derived, verification code: ${derived.verificationCode}',
+        );
 
         setState(() {
           _verificationCode = derived.verificationCode;
@@ -475,7 +534,9 @@ class SenderScreenState extends State<SenderScreen> {
         }
       } else if (result.type == FrameType.transferFailed) {
         final reason = String.fromCharCodes(result.plaintext);
-        final msg = reason.isEmpty ? 'The recipient could not verify the files.' : reason;
+        final msg = reason.isEmpty
+            ? 'The recipient could not verify the files.'
+            : reason;
         _log.error('Transfer failed: $msg');
         await _failTransfer(msg);
       } else if (result.type == FrameType.reject) {
@@ -528,7 +589,9 @@ class SenderScreenState extends State<SenderScreen> {
       _completionTimer?.cancel();
       _completionTimer = null;
       WakelockPlus.disable();
-      try { await TransferForegroundService.stop(); } catch (_) {}
+      try {
+        await TransferForegroundService.stop();
+      } catch (_) {}
       if (!mounted) return;
       _peer?.close();
       _peer = null;
@@ -619,10 +682,16 @@ class SenderScreenState extends State<SenderScreen> {
               onDataChannelMessage: _onDataChannelMessage,
               onConnectionFailed: _onConnectionFailed,
               onConnectionStateChange: (_) {},
+              onDiagnostic: _log.info,
             ),
           );
 
-          await _peer!.createAsSender();
+          try {
+            await _peer!.createAsSender();
+          } catch (error) {
+            _log.error('Failed to create sender peer connection: $error');
+            await _failTransfer('WebRTC setup failed: $error');
+          }
         }
 
         if (session.status == 'rejected' && mounted) {
@@ -636,6 +705,9 @@ class SenderScreenState extends State<SenderScreen> {
         } else if (session.status == 'failed' && _state != SenderState.error) {
           _failTransfer('The transfer failed on the recipient’s device.');
         }
+      }, onError: (error, stackTrace) {
+        _log.error('Firestore session listener failed: $error');
+        _failTransfer('Signaling failed while waiting for the receiver: $error');
       });
     } catch (e) {
       if (mounted) {
@@ -653,21 +725,17 @@ class SenderScreenState extends State<SenderScreen> {
 
   Future<void> _handleShareQR() async {
     try {
-      final boundary = _qrKey.currentContext?.findRenderObject()
-          as RenderRepaintBoundary?;
+      final boundary =
+          _qrKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
       if (boundary == null) return;
       final image = await boundary.toImage(pixelRatio: 3.0);
-      final byteData = await image.toByteData(
-        format: ui.ImageByteFormat.png,
-      );
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
       if (byteData == null) return;
       final pngBytes = byteData.buffer.asUint8List();
       final dir = await getTemporaryDirectory();
       final file = File('${dir.path}/filebeam_qr.png');
       await file.writeAsBytes(pngBytes);
-      await SharePlus.instance.share(
-        ShareParams(files: [XFile(file.path)]),
-      );
+      await SharePlus.instance.share(ShareParams(files: [XFile(file.path)]));
     } catch (e) {
       if (mounted) {
         AppFeedback.show(
@@ -741,8 +809,14 @@ class SenderScreenState extends State<SenderScreen> {
   int get _totalSize => _files.fold(0, (s, f) => s + f.size);
 
   void _previewFile(TransferFile file) {
-    final isImage = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp']
-        .contains(file.type.toLowerCase());
+    final isImage = [
+      'jpg',
+      'jpeg',
+      'png',
+      'gif',
+      'webp',
+      'bmp',
+    ].contains(file.type.toLowerCase());
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -1011,7 +1085,9 @@ class SenderScreenState extends State<SenderScreen> {
                               request.fromUsername.isEmpty
                                   ? 'Someone'
                                   : '@${request.fromUsername}',
-                              style: const TextStyle(fontWeight: FontWeight.w700),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                              ),
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
@@ -1193,7 +1269,7 @@ class SenderScreenState extends State<SenderScreen> {
     return Column(
       children: [
         GestureDetector(
-          onTap: _showPickerOptions,
+          onTap: _isPickingFiles ? null : _showPickerOptions,
           child: Container(
             padding: const EdgeInsets.fromLTRB(20, 22, 20, 18),
             decoration: BoxDecoration(
@@ -1235,7 +1311,7 @@ class SenderScreenState extends State<SenderScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
-                    onPressed: _showPickerOptions,
+                    onPressed: _isPickingFiles ? null : _showPickerOptions,
                     icon: const Icon(Icons.add_rounded),
                     label: const Text('Add files'),
                   ),
@@ -1244,6 +1320,53 @@ class SenderScreenState extends State<SenderScreen> {
             ),
           ),
         ),
+        if (_isPickingFiles) ...[
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          _pickTotal == 0
+                              ? 'Opening file picker…'
+                              : 'Preparing file ${_pickCompleted + 1} of $_pickTotal',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_pickCurrentName.isNotEmpty) ...[
+                    const SizedBox(height: 7),
+                    Text(
+                      _pickCurrentName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurface.withValues(alpha: 0.55),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  LinearProgressIndicator(
+                    value: _pickTotal == 0 ? null : _pickCompleted / _pickTotal,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         if (_files.isNotEmpty) ...[
           const SizedBox(height: 16),
           Text(
@@ -1261,10 +1384,7 @@ class SenderScreenState extends State<SenderScreen> {
                 separatorBuilder: (_, _) => const Divider(height: 1),
                 itemBuilder: (_, i) => ListTile(
                   dense: true,
-                  leading: Icon(
-                    _fileIcon(_files[i].type),
-                    color: cs.primary,
-                  ),
+                  leading: Icon(_fileIcon(_files[i].type), color: cs.primary),
                   title: Text(
                     _files[i].name,
                     style: const TextStyle(fontSize: 13),
@@ -1280,7 +1400,7 @@ class SenderScreenState extends State<SenderScreen> {
                   trailing: IconButton(
                     icon: Icon(Icons.close_rounded, size: 18, color: cs.error),
                     tooltip: 'Remove file',
-                    onPressed: () {
+                    onPressed: _isPickingFiles ? null : () {
                       setState(() => _files.removeAt(i));
                     },
                   ),
@@ -1293,7 +1413,7 @@ class SenderScreenState extends State<SenderScreen> {
           SizedBox(
             width: double.infinity,
             child: FilledButton.icon(
-              onPressed: _startSession,
+              onPressed: _isPickingFiles ? null : _startSession,
               icon: const Icon(Icons.link, size: 18),
               label: const Text('Create Share Link'),
             ),
@@ -1542,35 +1662,34 @@ class SenderScreenState extends State<SenderScreen> {
         ],
         const SizedBox(height: 14),
         // Show all files as completed
-        ..._files.map((file) => Card(
-              margin: const EdgeInsets.symmetric(vertical: 4),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.check_circle, size: 16, color: cs.primary),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        file.name,
-                        style: const TextStyle(fontSize: 13),
-                        overflow: TextOverflow.ellipsis,
-                      ),
+        ..._files.map(
+          (file) => Card(
+            margin: const EdgeInsets.symmetric(vertical: 4),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(Icons.check_circle, size: 16, color: cs.primary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      file.name,
+                      style: const TextStyle(fontSize: 13),
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    Text(
-                      formatBytes(file.size),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: cs.onSurface.withValues(alpha: 0.4),
-                      ),
+                  ),
+                  Text(
+                    formatBytes(file.size),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: cs.onSurface.withValues(alpha: 0.4),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            )),
+            ),
+          ),
+        ),
         const SizedBox(height: 12),
         ClipRRect(
           borderRadius: BorderRadius.circular(4),
@@ -1890,15 +2009,15 @@ class SenderScreenState extends State<SenderScreen> {
                       wasCompleted
                           ? 'Sent'
                           : wasInProgress
-                              ? 'Interrupted'
-                              : formatBytes(file.size),
+                          ? 'Interrupted'
+                          : formatBytes(file.size),
                       style: TextStyle(
                         fontSize: 12,
                         color: wasCompleted
                             ? cs.primary
                             : wasInProgress
-                                ? cs.error
-                                : cs.onSurface.withValues(alpha: 0.4),
+                            ? cs.error
+                            : cs.onSurface.withValues(alpha: 0.4),
                       ),
                     ),
                   ],
@@ -1919,10 +2038,7 @@ class SenderScreenState extends State<SenderScreen> {
             label: const Text('View Logs'),
           ),
           const SizedBox(height: 8),
-          TextButton(
-            onPressed: _handleReset,
-            child: const Text('Start over'),
-          ),
+          TextButton(onPressed: _handleReset, child: const Text('Start over')),
         ],
       ),
     );
@@ -1984,10 +2100,7 @@ class SenderScreenState extends State<SenderScreen> {
             child: const Text('Retry'),
           ),
           const SizedBox(height: 8),
-          TextButton(
-            onPressed: _handleReset,
-            child: const Text('Start over'),
-          ),
+          TextButton(onPressed: _handleReset, child: const Text('Start over')),
         ],
       ),
     );
@@ -2053,7 +2166,7 @@ class _PeerTransport implements Transport {
   _PeerTransport(this._peer);
 
   @override
-  void send(Uint8List data) => _peer.send(data);
+  Future<void> send(Uint8List data) => _peer.send(data);
 
   @override
   int get bufferedAmount => _peer.bufferedAmount;
