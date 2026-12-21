@@ -24,7 +24,7 @@ class _PipeTransport implements Transport {
   _PipeTransport({required this.onFrame});
 
   @override
-  void send(Uint8List data) {
+  Future<void> send(Uint8List data) async {
     _buffered += data.length;
     // Schedule delivery so sender and receiver don't run on the same stack.
     Future.microtask(() {

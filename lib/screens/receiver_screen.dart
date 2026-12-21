@@ -195,8 +195,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
           _log.error('HMAC verification failed — possible MITM');
           setState(() {
             _state = ReceiverState.error;
-            _error =
-                'Handshake verification failed. The connection may have been intercepted.';
+            _error = 'Handshake verification failed. The connection may have been intercepted.';
           });
           _peer?.close();
           return;
@@ -221,7 +220,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         final reply = encodeHandshakeMessage(
           HandshakeMessage(publicKey: _pubKeyRaw!, hmac: hmac),
         );
-        _peer?.send(reply);
+        await _peer?.send(reply);
 
         _log.info('Keys derived, code: ${derived.verificationCode}');
         setState(() {
@@ -427,6 +426,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
           onDataChannelMessage: _onDataChannelMessage,
           onConnectionFailed: _onConnectionFailed,
           onConnectionStateChange: (_) {},
+          onDiagnostic: _log.info,
         ),
       );
 
@@ -581,7 +581,8 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         return _buildResult(
           icon: Icons.timer_off_outlined,
           title: 'Link expired',
-          subtitle: 'This transfer link has expired. Ask the sender for a new one.',
+          subtitle:
+              'This transfer link has expired. Ask the sender for a new one.',
         );
       case ReceiverState.claimed:
         return _buildResult(
@@ -752,10 +753,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
           SizedBox(
             width: 36,
             height: 36,
-            child: CircularProgressIndicator(
-              strokeWidth: 3,
-              color: cs.primary,
-            ),
+            child: CircularProgressIndicator(strokeWidth: 3, color: cs.primary),
           ),
           const SizedBox(height: 18),
           Text(
@@ -804,9 +802,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                 Text(
                   'Confirm this code matches the sender\u2019s screen.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: cs.onSurface.withValues(alpha: 0.6),
-                  ),
+                  style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
                 ),
                 const SizedBox(height: 18),
                 _verificationCodePill(context, _verificationCode),
@@ -937,8 +933,9 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
     final p = _progress;
     if (p == null) return _buildSpinner('Waiting for data\u2026');
 
-    final totalPct =
-        p.totalBytes > 0 ? p.totalBytesTransferred / p.totalBytes : 0.0;
+    final totalPct = p.totalBytes > 0
+        ? p.totalBytesTransferred / p.totalBytes
+        : 0.0;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1180,15 +1177,15 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                       isVerified
                           ? 'Verified'
                           : isVerifying
-                              ? 'Verifying...'
-                              : formatBytes(file.size),
+                          ? 'Verifying...'
+                          : formatBytes(file.size),
                       style: TextStyle(
                         fontSize: 12,
                         color: isVerified
                             ? cs.primary
                             : isVerifying
-                                ? cs.tertiary
-                                : cs.onSurface.withValues(alpha: 0.4),
+                            ? cs.tertiary
+                            : cs.onSurface.withValues(alpha: 0.4),
                       ),
                     ),
                   ],
@@ -1292,10 +1289,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            f.name,
-                            style: const TextStyle(fontSize: 14),
-                          ),
+                          Text(f.name, style: const TextStyle(fontSize: 14)),
                           Text(
                             formatBytes(f.size),
                             style: TextStyle(
@@ -1323,7 +1317,9 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
   Widget _buildErrorResult() {
     final cs = Theme.of(context).colorScheme;
     // Show first line as the main message; full diagnostic is in the logs
-    final shortError = _error.contains('\n') ? _error.split('\n').first : _error;
+    final shortError = _error.contains('\n')
+        ? _error.split('\n').first
+        : _error;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 48),
@@ -1421,7 +1417,7 @@ class _PeerTransport implements Transport {
   _PeerTransport(this._peer);
 
   @override
-  void send(Uint8List data) => _peer.send(data);
+  Future<void> send(Uint8List data) => _peer.send(data);
 
   @override
   int get bufferedAmount => _peer.bufferedAmount;

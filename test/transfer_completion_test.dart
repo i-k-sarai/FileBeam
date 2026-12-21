@@ -10,7 +10,7 @@ class _MemoryTransport implements Transport {
   final frames = <Uint8List>[];
 
   @override
-  void send(Uint8List data) => frames.add(data);
+  Future<void> send(Uint8List data) async => frames.add(data);
 
   @override
   int get bufferedAmount => 0;
