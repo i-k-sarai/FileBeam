@@ -6,6 +6,8 @@ import '../services/auth_service.dart';
 import '../services/app_feedback.dart';
 import '../services/feature_flags.dart';
 import '../services/history_service.dart';
+import '../services/media_preferences.dart';
+import '../services/vault_service.dart';
 import '../services/user_service.dart';
 import 'auth_screen.dart';
 import 'vault_screen.dart';
@@ -30,6 +32,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _biometricEnabled = false;
   String _biometricLabel = 'Biometric unlock';
   bool _notificationsEnabled = false;
+  bool _exportReceivedMedia = false;
 
   @override
   void initState() {
@@ -44,9 +47,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final bioLabel = await AuthService.getBiometricLabel();
 
     var notifEnabled = false;
+    final exportReceivedMedia = await MediaPreferences.exportReceivedMedia;
     try {
-      final settings =
-          await FirebaseMessaging.instance.getNotificationSettings();
+      final settings = await FirebaseMessaging.instance
+          .getNotificationSettings();
       notifEnabled =
           settings.authorizationStatus == AuthorizationStatus.authorized ||
           settings.authorizationStatus == AuthorizationStatus.provisional;
@@ -62,6 +66,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _biometricEnabled = bioEnabled;
       _biometricLabel = bioLabel;
       _notificationsEnabled = notifEnabled;
+      _exportReceivedMedia = exportReceivedMedia;
     });
   }
 
@@ -299,9 +304,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               FilledButton(
                 onPressed: () async {
                   if (newController.text.length < 4) {
-                    setDialogState(
-                      () => error = 'Use at least 4 characters.',
-                    );
+                    setDialogState(() => error = 'Use at least 4 characters.');
                     return;
                   }
                   if (newController.text != confirmController.text) {
@@ -474,7 +477,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Clear History'),
         content: const Text(
-          'This will delete all transfer history and saved files. This cannot be undone.',
+          'This will delete transfer history, saved files, and every file in your vault. This cannot be undone.',
         ),
         actions: [
           TextButton(
@@ -492,6 +495,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     if (confirm == true) {
       await HistoryService.clearHistory();
+      await VaultService.clearItems();
       if (mounted) {
         AppFeedback.show(
           context,
@@ -684,13 +688,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 22),
         _sectionHeader('Data', cs),
         Card(
-          child: _tile(
-            cs: cs,
-            icon: Icons.delete_outline,
-            title: 'Clear transfer history',
-            subtitle: 'Delete all history and saved files',
-            onTap: _clearHistory,
-            iconColor: cs.error,
+          child: Column(
+            children: [
+              SwitchListTile(
+                secondary: const Icon(Icons.save_alt_rounded),
+                title: const Text('Export received files'),
+                subtitle: const Text(
+                  'Offer a device export after each receive. Files are also kept in FileBeam.',
+                ),
+                value: _exportReceivedMedia,
+                onChanged: (value) async {
+                  await MediaPreferences.setExportReceivedMedia(value);
+                  if (mounted) setState(() => _exportReceivedMedia = value);
+                },
+              ),
+              const Divider(height: 1),
+              _tile(
+                cs: cs,
+                icon: Icons.delete_outline,
+                title: 'Clear transfer history',
+                subtitle:
+                    'Delete transfer history, saved files, and vault contents',
+                onTap: _clearHistory,
+                iconColor: cs.error,
+              ),
+            ],
           ),
         ),
       ],

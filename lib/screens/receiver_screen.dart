@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -13,11 +14,15 @@ import '../firebase_service.dart';
 import '../services/app_feedback.dart';
 import '../services/foreground_service.dart';
 import '../services/history_service.dart';
+import '../services/media_preferences.dart';
 import '../services/transfer_log.dart';
 import '../signaling.dart';
 import '../peer.dart';
 import '../transfer.dart';
 import '../widgets/log_viewer.dart';
+import '../widgets/apple_back_button.dart';
+import '../widgets/media_viewer.dart';
+import '../widgets/transfer_progress_panel.dart';
 
 enum ReceiverState {
   scan,
@@ -60,6 +65,10 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
   final _log = TransferLog();
   int _verifyFileIndex = 0;
   int _verifyFileTotal = 0;
+  int _verifyBytesProcessed = 0;
+  int _verifyBytesTotal = 0;
+  int _verifyProgressBucket = -1;
+  int _verifyLoggedFileIndex = -1;
 
   PeerManager? _peer;
   FileReceiver? _receiver;
@@ -253,34 +262,61 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
             );
           }
         };
-        _receiver!.onVerifyProgressCb = (fileIndex, totalFiles) {
-          if (mounted) {
-            if (fileIndex < totalFiles) {
-              _log.info('Verifying ${_manifest![fileIndex].name}...');
-            } else {
-              _log.info('All files verified');
-            }
-            setState(() {
-              _state = ReceiverState.verifying;
-              _verifyFileIndex = fileIndex;
-              _verifyFileTotal = totalFiles;
-            });
-            TransferForegroundService.update(
-              body: fileIndex < totalFiles
-                  ? 'Verifying file ${fileIndex + 1}/$totalFiles...'
-                  : 'All files verified, saving...',
-            );
-          }
-        };
+        _receiver!.onVerifyProgressCb =
+            (fileIndex, totalFiles, bytesVerified, totalBytes) {
+              if (mounted) {
+                final bucket = totalBytes > 0
+                    ? (bytesVerified * 100 ~/ totalBytes).clamp(0, 100).toInt()
+                    : (totalFiles > 0 ? fileIndex * 100 ~/ totalFiles : 100);
+                if (fileIndex < totalFiles &&
+                    fileIndex != _verifyLoggedFileIndex) {
+                  _verifyLoggedFileIndex = fileIndex;
+                  _log.info('Verifying ${_manifest![fileIndex].name}...');
+                } else if (fileIndex >= totalFiles &&
+                    _verifyLoggedFileIndex != totalFiles) {
+                  _verifyLoggedFileIndex = totalFiles;
+                  _log.info('All files verified');
+                }
+                if (_state != ReceiverState.verifying ||
+                    bucket != _verifyProgressBucket ||
+                    fileIndex != _verifyFileIndex ||
+                    totalFiles != _verifyFileTotal) {
+                  _verifyProgressBucket = bucket;
+                  setState(() {
+                    _state = ReceiverState.verifying;
+                    _verifyFileIndex = fileIndex;
+                    _verifyFileTotal = totalFiles;
+                    _verifyBytesProcessed = bytesVerified;
+                    _verifyBytesTotal = totalBytes;
+                  });
+                  TransferForegroundService.update(
+                    body: fileIndex < totalFiles
+                        ? 'Verifying files · $bucket%'
+                        : 'All files verified, saving...',
+                  );
+                }
+              }
+            };
         _receiver!.onCompleteCb = (files) async {
           WakelockPlus.disable();
           await TransferForegroundService.stop();
           for (final f in files) {
-            await HistoryService.addReceivedRecord(
-              fileName: f.name,
-              fileSize: f.size,
-              fileData: f.data,
-            );
+            if (f.path != null) {
+              await HistoryService.addReceivedRecordFromPath(
+                fileName: f.name,
+                fileSize: f.size,
+                sourcePath: f.path!,
+              );
+            } else {
+              await HistoryService.addReceivedRecord(
+                fileName: f.name,
+                fileSize: f.size,
+                fileData: f.data,
+              );
+            }
+          }
+          if (mounted) {
+            setState(() => _receivedFiles = files);
           }
         };
         _receiver!.onAwaitingConfirmationCb = () {
@@ -298,6 +334,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
               message: 'Files received and verified.',
               type: FeedbackType.success,
             );
+            unawaited(_offerDeviceExportIfEnabled(files));
           }
         };
         _receiver!.onErrorCb = (err) {
@@ -475,7 +512,11 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
     try {
       final dir = await getApplicationDocumentsDirectory();
       final path = '${dir.path}/${file.name}';
-      await File(path).writeAsBytes(file.data);
+      if (file.path != null) {
+        await File(file.path!).copy(path);
+      } else {
+        await File(path).writeAsBytes(file.data);
+      }
 
       if (mounted) {
         AppFeedback.show(
@@ -497,12 +538,44 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
     }
   }
 
+  Future<void> _viewReceivedFile(ReceivedFile file) async {
+    if (!MediaViewerScreen.canPreview(file.name)) return;
+    var path = file.path;
+    if (path == null) {
+      final dir = await getTemporaryDirectory();
+      path =
+          '${dir.path}/${DateTime.now().microsecondsSinceEpoch}_${file.name}';
+      await File(path).writeAsBytes(file.data);
+    }
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MediaViewerScreen(filePath: path!, fileName: file.name),
+      ),
+    );
+  }
+
+  Future<void> _offerDeviceExportIfEnabled(List<ReceivedFile> files) async {
+    if (!await MediaPreferences.exportReceivedMedia || !mounted) return;
+    final paths = files.map((file) => file.path).whereType<String>().toList();
+    if (paths.isEmpty) return;
+    try {
+      await SharePlus.instance.share(
+        ShareParams(files: paths.map((path) => XFile(path)).toList()),
+      );
+    } catch (error) {
+      _log.warn('Device export could not be opened: $error');
+    }
+  }
+
   int get _totalSize => _manifest?.fold<int>(0, (s, f) => s + f.size) ?? 0;
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        leading: fileBeamBackButton(context),
         title: Row(
           children: [
             Icon(
@@ -929,155 +1002,23 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
   }
 
   Widget _buildReceiving() {
-    final cs = Theme.of(context).colorScheme;
     final p = _progress;
-    if (p == null) return _buildSpinner('Waiting for data\u2026');
+    if (p == null) return _buildSpinner('Waiting for files…');
 
-    final totalPct = p.totalBytes > 0
-        ? p.totalBytesTransferred / p.totalBytes
-        : 0.0;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Downloading files',
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            Text(
-              '${(totalPct * 100).toInt()}%',
-              style: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
-                color: cs.primary,
-              ),
-            ),
-          ],
-        ),
-        if (_verificationCode.isNotEmpty) ...[
-          const SizedBox(height: 4),
-          Text(
-            'Verified: $_verificationCode',
-            style: TextStyle(
-              fontSize: 12,
-              color: cs.onSurface.withValues(alpha: 0.5),
-            ),
-          ),
-        ],
-        const SizedBox(height: 14),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(6),
-          child: LinearProgressIndicator(value: totalPct, minHeight: 8),
-        ),
-        const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              '${formatBytes(p.totalBytesTransferred)} / ${formatBytes(p.totalBytes)}',
-              style: TextStyle(
-                fontSize: 12,
-                color: cs.onSurface.withValues(alpha: 0.5),
-              ),
-            ),
-            Text(
-              formatSpeed(p.speedBps),
-              style: TextStyle(fontSize: 12, color: cs.tertiary),
-            ),
-            Text(
-              'ETA: ${formatEta(p.etaSeconds)}',
-              style: TextStyle(
-                fontSize: 12,
-                color: cs.onSurface.withValues(alpha: 0.5),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        // Per-file progress
-        if (_manifest != null)
-          ...List.generate(_manifest!.length, (i) {
-            final file = _manifest![i];
-            final isCurrentFile = i == p.fileIndex;
-            final isCompleted = i < p.fileIndex;
-            final filePct = isCompleted
-                ? 1.0
-                : (isCurrentFile && p.fileTotalBytes > 0
-                      ? p.fileBytesTransferred / p.fileTotalBytes
-                      : 0.0);
-
-            return Card(
-              margin: const EdgeInsets.symmetric(vertical: 4),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        if (isCompleted)
-                          Icon(Icons.check_circle, size: 16, color: cs.primary)
-                        else if (isCurrentFile)
-                          Icon(
-                            Icons.download_rounded,
-                            size: 16,
-                            color: cs.tertiary,
-                          )
-                        else
-                          Icon(
-                            Icons.circle_outlined,
-                            size: 16,
-                            color: cs.onSurface.withValues(alpha: 0.2),
-                          ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            file.name,
-                            style: const TextStyle(fontSize: 13),
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        Text(
-                          formatBytes(file.size),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurface.withValues(alpha: 0.4),
-                          ),
-                        ),
-                        if (isCurrentFile) ...[
-                          const SizedBox(width: 8),
-                          Text(
-                            formatSpeed(p.speedBps),
-                            style: TextStyle(fontSize: 11, color: cs.tertiary),
-                          ),
-                        ],
-                      ],
-                    ),
-                    if (isCurrentFile || isCompleted) ...[
-                      const SizedBox(height: 6),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(4),
-                        child: LinearProgressIndicator(
-                          value: filePct,
-                          minHeight: 4,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            );
-          }),
+    return TransferProgressPanel(
+      title: 'Receiving files',
+      progress: p.totalBytes > 0 ? p.totalBytesTransferred / p.totalBytes : 0,
+      totalBytesTransferred: p.totalBytesTransferred,
+      totalBytes: p.totalBytes,
+      speedBps: p.speedBps,
+      etaSeconds: p.etaSeconds,
+      currentFileName: p.fileName,
+      currentFileBytes: p.fileBytesTransferred,
+      currentFileSize: p.fileTotalBytes,
+      currentFileIndex: p.fileIndex,
+      files: [
+        for (final file in _manifest ?? const <FileManifestEntry>[])
+          TransferProgressFile(name: file.name, size: file.size),
       ],
     );
   }
@@ -1085,114 +1026,124 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
   Widget _buildVerifying() {
     final cs = Theme.of(context).colorScheme;
     final allDone = _verifyFileIndex >= _verifyFileTotal;
-    final pct = _verifyFileTotal > 0
-        ? _verifyFileIndex / _verifyFileTotal
-        : 0.0;
+    final progress = _verifyBytesTotal > 0
+        ? (_verifyBytesProcessed / _verifyBytesTotal).clamp(0.0, 1.0)
+        : (_verifyFileTotal > 0
+              ? (_verifyFileIndex / _verifyFileTotal).clamp(0.0, 1.0)
+              : 0.0);
+    final currentName =
+        !allDone && _manifest != null && _verifyFileIndex < _manifest!.length
+        ? _manifest![_verifyFileIndex].name
+        : null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                allDone ? 'Saving files' : 'Verifying files',
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            if (!allDone)
-              Text(
-                '${_verifyFileIndex + 1} / $_verifyFileTotal',
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  color: cs.primary,
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        Text(
-          allDone
-              ? 'All files verified, saving to device...'
-              : 'Checking file integrity...',
-          style: TextStyle(
-            fontSize: 13,
-            color: cs.onSurface.withValues(alpha: 0.55),
-          ),
-        ),
-        const SizedBox(height: 14),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(6),
-          child: LinearProgressIndicator(
-            value: allDone ? null : pct,
-            minHeight: 8,
-          ),
-        ),
-        const SizedBox(height: 16),
-        if (_manifest != null)
-          ...List.generate(_manifest!.length, (i) {
-            final file = _manifest![i];
-            final isVerified = i < _verifyFileIndex;
-            final isVerifying = i == _verifyFileIndex && !allDone;
-
-            return Card(
-              margin: const EdgeInsets.symmetric(vertical: 4),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                child: Row(
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
                   children: [
-                    if (isVerified)
-                      Icon(Icons.verified_rounded, size: 16, color: cs.primary)
-                    else if (isVerifying)
-                      SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: cs.tertiary,
-                        ),
-                      )
-                    else
-                      Icon(
-                        Icons.circle_outlined,
-                        size: 16,
-                        color: cs.onSurface.withValues(alpha: 0.2),
-                      ),
-                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        file.name,
-                        style: const TextStyle(fontSize: 13),
-                        overflow: TextOverflow.ellipsis,
+                        allDone ? 'Saving files' : 'Verifying files',
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w700),
                       ),
                     ),
                     Text(
-                      isVerified
-                          ? 'Verified'
-                          : isVerifying
-                          ? 'Verifying...'
-                          : formatBytes(file.size),
+                      allDone ? '100%' : '${(progress * 100).round()}%',
                       style: TextStyle(
-                        fontSize: 12,
-                        color: isVerified
-                            ? cs.primary
-                            : isVerifying
-                            ? cs.tertiary
-                            : cs.onSurface.withValues(alpha: 0.4),
+                        color: cs.primary,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ],
                 ),
+                const SizedBox(height: 10),
+                LinearProgressIndicator(
+                  value: allDone ? 1 : progress,
+                  minHeight: 8,
+                ),
+                if (currentName != null) ...[
+                  const SizedBox(height: 14),
+                  Text(
+                    'Checking file integrity',
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    currentName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ] else ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    'Files verified. Saving them to this device…',
+                    style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+                  ),
+                ],
+                if (_verifyBytesTotal > 0) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    '${formatBytes(_verifyBytesProcessed)} of ${formatBytes(_verifyBytesTotal)} checked',
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (_manifest != null && _manifest!.length > 1)
+          Card(
+            child: Theme(
+              data: Theme.of(context).copyWith(
+                splashFactory: NoSplash.splashFactory,
+                splashColor: Colors.transparent,
+                highlightColor: Colors.transparent,
               ),
-            );
-          }),
+              child: ExpansionTile(
+                shape: const Border(),
+                collapsedShape: const Border(),
+                title: Text('Files · ${_manifest!.length}'),
+                children: [
+                  for (var i = 0; i < _manifest!.length; i++)
+                    ListTile(
+                      dense: true,
+                      leading: Icon(
+                        i < _verifyFileIndex
+                            ? Icons.verified_rounded
+                            : i == _verifyFileIndex && !allDone
+                            ? Icons.sync_rounded
+                            : Icons.circle_outlined,
+                        color: i < _verifyFileIndex
+                            ? cs.primary
+                            : cs.onSurfaceVariant,
+                        size: 19,
+                      ),
+                      title: Text(
+                        _manifest![i].name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: Text(
+                        formatBytes(_manifest![i].size),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -1300,9 +1251,15 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                         ],
                       ),
                     ),
+                    if (MediaViewerScreen.canPreview(f.name))
+                      IconButton(
+                        tooltip: 'View in FileBeam',
+                        onPressed: () => _viewReceivedFile(f),
+                        icon: const Icon(Icons.play_circle_outline_rounded),
+                      ),
                     FilledButton.tonal(
                       onPressed: () => _saveFile(f),
-                      child: const Text('Save'),
+                      child: const Text('Export'),
                     ),
                   ],
                 ),

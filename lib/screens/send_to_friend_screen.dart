@@ -18,6 +18,8 @@ import '../signaling.dart';
 import '../peer.dart';
 import '../transfer.dart';
 import '../widgets/log_viewer.dart';
+import '../widgets/apple_back_button.dart';
+import '../widgets/transfer_progress_panel.dart';
 
 class SendToFriendScreen extends StatefulWidget {
   final UserProfile friend;
@@ -49,6 +51,8 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
   int _pickCompleted = 0;
   int _pickTotal = 0;
   String _pickCurrentName = '';
+  bool _isPreparingTransfer = false;
+  int _preparationPercent = 0;
   String _verificationCode = '';
   TransferProgress? _progress;
   String _error = '';
@@ -185,15 +189,24 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         if (!mounted) return;
         setState(() => _pickCurrentName = pickedFile.name);
         await WidgetsBinding.instance.endOfFrame;
-        final bytes = await pickedFile.readAsBytes();
+        var path = pickedFile.path;
+        if (path == null) {
+          final tempDir = await Directory.systemTemp.createTemp('filebeam_pick_');
+          final tempFile = File('${tempDir.path}/${pickedFile.name}');
+          final sink = tempFile.openWrite();
+          await sink.addStream(pickedFile.readAsByteStream());
+          await sink.close();
+          path = tempFile.path;
+        }
+        final size = await File(path).length();
         if (!mounted) return;
         setState(() {
           _files.add(
             TransferFile(
               name: pickedFile.name,
-              size: bytes.length,
+              size: size,
               type: pickedFile.extension ?? '',
-              data: bytes,
+              path: path,
             ),
           );
           _pickCompleted++;
@@ -234,7 +247,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         if (!mounted) return;
         setState(() => _pickCurrentName = image.name);
         await WidgetsBinding.instance.endOfFrame;
-        final bytes = await File(image.path).readAsBytes();
+        final size = await File(image.path).length();
         if (!mounted) return;
         final ext = image.name.split('.').length > 1
             ? image.name.split('.').last
@@ -243,9 +256,9 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           _files.add(
             TransferFile(
               name: image.name,
-              size: bytes.length,
+              size: size,
               type: ext,
-              data: bytes,
+              path: image.path,
             ),
           );
           _pickCompleted++;
@@ -368,8 +381,33 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
 
         _log.info('Computing file hashes...');
         final manifest = <FileManifestEntry>[];
+        final totalHashBytes = _totalSize;
+        var hashedBytes = 0;
+        setState(() {
+          _isPreparingTransfer = true;
+          _preparationPercent = 0;
+        });
         for (final file in _files) {
-          final hash = await computeFileHash(file.data);
+          final hash = file.data != null
+              ? await computeFileHash(file.data!)
+              : await computeFileHashFromStream(
+                  File(file.path!).openRead(),
+                  onProgress: (processed) {
+                    final percent = totalHashBytes == 0
+                        ? 100
+                        : ((hashedBytes + processed) * 100 / totalHashBytes)
+                              .round();
+                    if (mounted && percent != _preparationPercent) {
+                      setState(() => _preparationPercent = percent);
+                    }
+                  },
+                );
+          hashedBytes += file.size;
+          if (mounted) {
+            setState(() => _preparationPercent = totalHashBytes == 0
+                ? 100
+                : (hashedBytes * 100 / totalHashBytes).round());
+          }
           manifest.add(
             FileManifestEntry(
               name: file.name,
@@ -380,6 +418,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           );
           _log.info('Hashed ${file.name} (${formatBytes(file.size)})');
         }
+        if (mounted) setState(() => _isPreparingTransfer = false);
 
         final transport = _PeerTransport(_peer!);
         _sender = FileSender(
@@ -464,11 +503,19 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         String? historyError;
         for (final file in _files) {
           try {
-            await HistoryService.addSentRecord(
-              fileName: file.name,
-              fileSize: file.size,
-              fileData: file.data,
-            );
+            if (file.path != null) {
+              await HistoryService.addSentRecordFromPath(
+                fileName: file.name,
+                fileSize: file.size,
+                sourcePath: file.path!,
+              );
+            } else {
+              await HistoryService.addSentRecord(
+                fileName: file.name,
+                fileSize: file.size,
+                fileData: file.data!,
+              );
+            }
           } catch (error) {
             historyError = error.toString();
             break;
@@ -753,7 +800,9 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                     borderRadius: BorderRadius.circular(14),
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxHeight: 300),
-                      child: Image.memory(file.data, fit: BoxFit.contain),
+                      child: file.path != null
+                          ? Image.file(File(file.path!), fit: BoxFit.contain)
+                          : Image.memory(file.data!, fit: BoxFit.contain),
                     ),
                   )
                 else
@@ -842,6 +891,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
 
     return Scaffold(
       appBar: AppBar(
+        leading: fileBeamBackButton(context),
         title: Row(
           children: [
             CircleAvatar(
@@ -1053,17 +1103,11 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                 children: [
                   Row(
                     children: [
-                      const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                      const SizedBox(width: 10),
                       Expanded(
                         child: Text(
                           _pickTotal == 0
-                              ? 'Opening file picker…'
-                              : 'Preparing file ${_pickCompleted + 1} of $_pickTotal',
+                              ? 'Preparing selected files…'
+                              : 'Preparing files · ${(_pickCompleted * 100 / _pickTotal).round()}%',
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                       ),
@@ -1282,17 +1326,21 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: cs.onSurface.withValues(alpha: 0.4),
+                if (!_isPreparingTransfer) ...[
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: cs.onSurface.withValues(alpha: 0.4),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 10),
+                  const SizedBox(width: 10),
+                ],
                 Text(
-                  'Waiting for acceptance\u2026',
+                  _isPreparingTransfer
+                      ? 'Preparing files · $_preparationPercent%'
+                      : 'Waiting for acceptance\u2026',
                   style: TextStyle(
                     fontSize: 13,
                     color: cs.onSurface.withValues(alpha: 0.55),
@@ -1300,6 +1348,10 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                 ),
               ],
             ),
+            if (_isPreparingTransfer) ...[
+              const SizedBox(height: 12),
+              LinearProgressIndicator(value: _preparationPercent / 100),
+            ],
           ],
         ),
       ),
@@ -1433,139 +1485,30 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
   }
 
   Widget _buildSending() {
-    final cs = Theme.of(context).colorScheme;
     final p = _progress;
-    if (p == null) return _buildSpinner('Preparing\u2026');
-
-    final totalPct = p.totalBytes > 0
-        ? p.totalBytesTransferred / p.totalBytes
-        : 0.0;
+    if (p == null) return _buildSpinner('Preparing transfer…');
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Sending to ${widget.friend.displayName}',
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            Text(
-              '${(totalPct * 100).toInt()}%',
-              style: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
-                color: cs.primary,
-              ),
-            ),
+        TransferProgressPanel(
+          title: 'Sending to ${widget.friend.displayName}',
+          progress: p.totalBytes > 0
+              ? p.totalBytesTransferred / p.totalBytes
+              : 0,
+          totalBytesTransferred: p.totalBytesTransferred,
+          totalBytes: p.totalBytes,
+          speedBps: p.speedBps,
+          etaSeconds: p.etaSeconds,
+          currentFileName: p.fileName,
+          currentFileBytes: p.fileBytesTransferred,
+          currentFileSize: p.fileTotalBytes,
+          currentFileIndex: p.fileIndex,
+          files: [
+            for (final file in _files)
+              TransferProgressFile(name: file.name, size: file.size),
           ],
         ),
-        const SizedBox(height: 14),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(6),
-          child: LinearProgressIndicator(value: totalPct, minHeight: 8),
-        ),
-        const SizedBox(height: 10),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              '${formatBytes(p.totalBytesTransferred)} / ${formatBytes(p.totalBytes)}',
-              style: TextStyle(
-                fontSize: 12,
-                color: cs.onSurface.withValues(alpha: 0.5),
-              ),
-            ),
-            Text(
-              formatSpeed(p.speedBps),
-              style: TextStyle(fontSize: 12, color: cs.tertiary),
-            ),
-            Text(
-              'ETA: ${formatEta(p.etaSeconds)}',
-              style: TextStyle(
-                fontSize: 12,
-                color: cs.onSurface.withValues(alpha: 0.5),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        // Per-file list
-        ..._files.asMap().entries.map((entry) {
-          final i = entry.key;
-          final file = entry.value;
-          final isCurrentFile = i == p.fileIndex;
-          final isCompleted = i < p.fileIndex;
-
-          final filePct = isCompleted
-              ? 1.0
-              : (isCurrentFile && p.fileTotalBytes > 0
-                    ? p.fileBytesTransferred / p.fileTotalBytes
-                    : 0.0);
-
-          return Card(
-            margin: const EdgeInsets.symmetric(vertical: 4),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      if (isCompleted)
-                        Icon(Icons.check_circle, size: 16, color: cs.primary)
-                      else if (isCurrentFile)
-                        Icon(Icons.upload_rounded, size: 16, color: cs.tertiary)
-                      else
-                        Icon(
-                          Icons.circle_outlined,
-                          size: 16,
-                          color: cs.onSurface.withValues(alpha: 0.2),
-                        ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          file.name,
-                          style: const TextStyle(fontSize: 13),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      Text(
-                        formatBytes(file.size),
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: cs.onSurface.withValues(alpha: 0.4),
-                        ),
-                      ),
-                      if (isCurrentFile) ...[
-                        const SizedBox(width: 8),
-                        Text(
-                          formatSpeed(p.speedBps),
-                          style: TextStyle(fontSize: 11, color: cs.tertiary),
-                        ),
-                      ],
-                    ],
-                  ),
-                  if (isCurrentFile || isCompleted) ...[
-                    const SizedBox(height: 6),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(4),
-                      child: LinearProgressIndicator(
-                        value: filePct,
-                        minHeight: 4,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          );
-        }),
       ],
     );
   }
@@ -1849,7 +1792,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
   }
 }
 
-class _PeerTransport implements Transport {
+class _PeerTransport implements Transport, CurrentBufferedAmountTransport {
   final PeerManager _peer;
   _PeerTransport(this._peer);
 
@@ -1858,6 +1801,9 @@ class _PeerTransport implements Transport {
 
   @override
   int get bufferedAmount => _peer.bufferedAmount;
+
+  @override
+  Future<int> getCurrentBufferedAmount() => _peer.getCurrentBufferedAmount();
 
   @override
   set bufferedAmountLowThreshold(int value) =>

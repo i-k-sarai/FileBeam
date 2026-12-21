@@ -86,6 +86,26 @@ class HistoryService {
     return record;
   }
 
+  static Future<TransferRecord> addSentRecordFromPath({
+    required String fileName,
+    required int fileSize,
+    required String sourcePath,
+  }) async {
+    final filePath = await _saveTransferFileFromPath(fileName, sourcePath);
+    final records = await getHistory();
+    final record = TransferRecord(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      fileName: fileName,
+      fileSize: fileSize,
+      direction: 'sent',
+      timestamp: DateTime.now(),
+      filePath: filePath,
+    );
+    records.insert(0, record);
+    await _saveHistory(records);
+    return record;
+  }
+
   static Future<TransferRecord> addReceivedRecord({
     required String fileName,
     required int fileSize,
@@ -93,6 +113,26 @@ class HistoryService {
   }) async {
     final filePath = await _saveTransferFile(fileName, fileData);
 
+    final records = await getHistory();
+    final record = TransferRecord(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      fileName: filePath.split('/').last,
+      fileSize: fileSize,
+      direction: 'received',
+      timestamp: DateTime.now(),
+      filePath: filePath,
+    );
+    records.insert(0, record);
+    await _saveHistory(records);
+    return record;
+  }
+
+  static Future<TransferRecord> addReceivedRecordFromPath({
+    required String fileName,
+    required int fileSize,
+    required String sourcePath,
+  }) async {
+    final filePath = await _saveTransferFileFromPath(fileName, sourcePath);
     final records = await getHistory();
     final record = TransferRecord(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
@@ -132,6 +172,29 @@ class HistoryService {
     final filePath = '${transferDir.path}/$targetName';
     await File(filePath).writeAsBytes(fileData);
     return filePath;
+  }
+
+  static Future<String> _saveTransferFileFromPath(
+    String fileName,
+    String sourcePath,
+  ) async {
+    final dir = await getApplicationDocumentsDirectory();
+    final transferDir = Directory('${dir.path}/transfers');
+    await transferDir.create(recursive: true);
+
+    var targetName = fileName;
+    var counter = 1;
+    while (await File('${transferDir.path}/$targetName').exists()) {
+      final ext = fileName.contains('.') ? '.${fileName.split('.').last}' : '';
+      final base = fileName.contains('.')
+          ? fileName.substring(0, fileName.lastIndexOf('.'))
+          : fileName;
+      targetName = '$base ($counter)$ext';
+      counter++;
+    }
+    final destination = '${transferDir.path}/$targetName';
+    await File(sourcePath).copy(destination);
+    return destination;
   }
 
   static Future<void> deleteRecord(String id) async {

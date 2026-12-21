@@ -108,13 +108,35 @@ class PeerManager {
   }
 
   Future<void> send(Uint8List data) async {
-    if (_dc == null || _dc!.state != RTCDataChannelState.RTCDataChannelOpen) {
-      throw StateError('Data channel not open');
+    final channel = _dc;
+    if (channel == null ||
+        channel.state != RTCDataChannelState.RTCDataChannelOpen) {
+      final reason =
+          'WebRTC send rejected before native send: data channel is '
+          '${channel?.state?.name ?? 'missing'}; ${_stateSnapshot()}';
+      callbacks.onDiagnostic(reason);
+      throw StateError(reason);
     }
-    await _dc!.send(RTCDataChannelMessage.fromBinary(data));
+    try {
+      await channel.send(RTCDataChannelMessage.fromBinary(data));
+    } catch (error) {
+      final buffered = await _readBufferedAmount(channel);
+      final reason =
+          'WebRTC data channel send failed: native/plugin error="$error"; '
+          'frameBytes=${data.length}; bufferedBytes=$buffered; '
+          'channel=${channel.state?.name ?? 'unknown'}; ${_stateSnapshot()}';
+      callbacks.onDiagnostic(reason);
+      throw StateError(reason);
+    }
   }
 
   int get bufferedAmount => _dc?.bufferedAmount ?? 0;
+
+  Future<int> getCurrentBufferedAmount() async {
+    final channel = _dc;
+    if (channel == null) return 0;
+    return channel.getBufferedAmount();
+  }
 
   set bufferedAmountLowThreshold(int value) {
     // flutter_webrtc doesn't directly expose bufferedAmountLowThreshold on all platforms,
@@ -194,7 +216,11 @@ class PeerManager {
         callbacks.onDataChannelOpen();
       } else if (state == RTCDataChannelState.RTCDataChannelClosing ||
           state == RTCDataChannelState.RTCDataChannelClosed) {
-        callbacks.onDiagnostic('Data channel state: ${state.name}');
+        final buffered = dc.bufferedAmount ?? 0;
+        callbacks.onDiagnostic(
+          'WebRTC data channel entered ${state.name}; '
+          'bufferedBytes=$buffered; ${_stateSnapshot()}',
+        );
         callbacks.onDataChannelClose();
       }
     };
@@ -209,6 +235,18 @@ class PeerManager {
         _onBufferedAmountLowCb!();
       }
     };
+  }
+
+  String _stateSnapshot() =>
+      'peer=${_peerState?.name ?? 'unknown'}, '
+      'ice=${_iceState?.name ?? 'unknown'}';
+
+  Future<int> _readBufferedAmount(RTCDataChannel channel) async {
+    try {
+      return await channel.getBufferedAmount();
+    } catch (_) {
+      return channel.bufferedAmount ?? -1;
+    }
   }
 
   void _bufferIceCandidate(Map<String, dynamic> candidate) {

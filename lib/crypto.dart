@@ -449,6 +449,22 @@ Future<String> computeFileHash(Uint8List data) async {
   return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
 }
 
+Future<String> computeFileHashFromStream(
+  Stream<List<int>> data, {
+  void Function(int bytesProcessed)? onProgress,
+}) async {
+  final sink = _sha256.toSync().newHashSink();
+  var bytesProcessed = 0;
+  await for (final chunk in data) {
+    sink.addSlice(chunk, 0, chunk.length, false);
+    bytesProcessed += chunk.length;
+    onProgress?.call(bytesProcessed);
+  }
+  sink.close();
+  final hash = await sink.hash();
+  return hash.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+}
+
 /// Top-level function for use with [compute].
 Future<String> _computeFileHashIsolate(Uint8List data) async {
   final sha = Sha256();

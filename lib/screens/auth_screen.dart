@@ -2,6 +2,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/user_service.dart';
+import '../widgets/apple_back_button.dart';
 
 /// Maps Firebase Auth error codes and common exceptions to user-friendly text.
 String _friendlyAuthError(Object error) {
@@ -329,7 +330,10 @@ class _AuthScreenState extends State<AuthScreen>
     final cs = Theme.of(context).colorScheme;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Account')),
+      appBar: AppBar(
+        leading: fileBeamBackButton(context),
+        title: const Text('Account'),
+      ),
       body: SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(22, 12, 22, 28),

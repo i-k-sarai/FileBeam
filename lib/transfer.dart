@@ -7,6 +7,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -14,9 +15,9 @@ import 'crypto.dart';
 
 // Keep the encrypted frame below WebRTC SCTP's 256 KiB message limit.
 // encryptFrame adds framing/authentication bytes to each plaintext chunk.
-const chunkSize = 240 * 1024;
-const _bufferedAmountLow = 1024 * 1024; // 1 MB — keep the network pipe full
-const _pipelineDepth = 8; // pre-encrypt this many chunks ahead
+const chunkSize = 190 * 1024;
+const _bufferedAmountLow = 1024 * 1024; // 1 MB network window
+const _pipelineDepth = 8; // bounded encrypted look-ahead (~1 MB)
 const _drainPollMs = 10; // poll bufferedAmount every 10ms
 const _drainTimeoutMs = 30000; // give up after 30s of no drain
 
@@ -29,6 +30,10 @@ abstract class Transport {
   int get bufferedAmount;
   set bufferedAmountLowThreshold(int value);
   void onBufferedAmountLow(void Function() callback);
+}
+
+abstract interface class CurrentBufferedAmountTransport {
+  Future<int> getCurrentBufferedAmount();
 }
 
 // ---------------------------------------------------------------------------
@@ -67,17 +72,30 @@ class TransferFile {
   final String name;
   final int size;
   final String type;
-  final Uint8List data;
+  final Uint8List? data;
+  final String? path;
+  RandomAccessFile? _source;
 
   TransferFile({
     required this.name,
     required this.size,
     required this.type,
-    required this.data,
-  });
+    this.data,
+    this.path,
+  }) : assert(data != null || path != null);
 
-  Uint8List slice(int start, int end) {
-    return data.sublist(start, end);
+  Future<Uint8List> readRange(int start, int end) async {
+    final memory = data;
+    if (memory != null) return memory.sublist(start, end);
+    final handle = _source ??= await File(path!).open(mode: FileMode.read);
+    await handle.setPosition(start);
+    return await handle.read(end - start);
+  }
+
+  Future<void> closeSource() async {
+    final handle = _source;
+    _source = null;
+    await handle?.close();
   }
 }
 
@@ -115,6 +133,15 @@ class FileSender {
   }
 
   void cancel() => _cancelled = true;
+
+  Future<int> _currentBufferedAmount() {
+    final transport = _transport;
+    if (transport is CurrentBufferedAmountTransport) {
+      return (transport as CurrentBufferedAmountTransport)
+          .getCurrentBufferedAmount();
+    }
+    return Future.value(transport.bufferedAmount);
+  }
 
   Future<void> sendManifest() async {
     final data = Uint8List.fromList(
@@ -157,7 +184,8 @@ class FileSender {
             'buffered ${_transport.bufferedAmount}): $e';
         onLog?.call(msg);
         onError?.call(msg);
-        return;
+        _cancelled = true;
+        break;
       }
     }
 
@@ -178,6 +206,9 @@ class FileSender {
         onLog?.call(msg);
         onError?.call(msg);
       }
+    }
+    for (final file in _files) {
+      await file.closeSource();
     }
   }
 
@@ -224,7 +255,7 @@ class FileSender {
           encOffset < file.size &&
           !_cancelled) {
         final end = math.min(encOffset + chunkSize, file.size);
-        final chunk = file.slice(encOffset, end);
+        final chunk = await file.readRange(encOffset, end);
         try {
           final frame = await encryptFrame(
             _keys.senderKey,
@@ -250,15 +281,21 @@ class FileSender {
 
     while (pendingFrames.isNotEmpty && !_cancelled) {
       // Wait for buffer to drain before sending (with timeout)
-      if (_transport.bufferedAmount > _bufferedAmountLow) {
-        await _waitForDrain(file.name);
+      final nextFrameSize = pendingFrames.first.$1.length;
+      if (await _currentBufferedAmount() + nextFrameSize >
+          _bufferedAmountLow) {
+        await _waitForDrain(file.name, nextFrameSize);
       }
 
       // Send all ready frames that fit in the buffer
       while (pendingFrames.isNotEmpty &&
-          _transport.bufferedAmount <= _bufferedAmountLow &&
           !_cancelled) {
-        final (frame, chunkLen) = pendingFrames.removeAt(0);
+        final (frame, chunkLen) = pendingFrames.first;
+        if (await _currentBufferedAmount() + frame.length >
+            _bufferedAmountLow) {
+          break;
+        }
+        pendingFrames.removeAt(0);
         try {
           await _transport.send(frame);
         } catch (e) {
@@ -302,18 +339,20 @@ class FileSender {
 
   /// Polls bufferedAmount until it drops below threshold.
   /// Times out after [_drainTimeoutMs] to avoid hanging forever.
-  Future<void> _waitForDrain(String fileName) async {
+  Future<void> _waitForDrain(String fileName, int nextFrameSize) async {
     final deadline = DateTime.now().add(
       const Duration(milliseconds: _drainTimeoutMs),
     );
     var logged = false;
 
-    while (_transport.bufferedAmount > _bufferedAmountLow && !_cancelled) {
+    while (await _currentBufferedAmount() + nextFrameSize >
+            _bufferedAmountLow &&
+        !_cancelled) {
       if (DateTime.now().isAfter(deadline)) {
         throw StateError(
           'Send buffer did not drain for ${_drainTimeoutMs ~/ 1000}s '
           'while sending $fileName '
-          '(buffered: ${_transport.bufferedAmount}, '
+          '(buffered: ${await _currentBufferedAmount()}, '
           'threshold: $_bufferedAmountLow, '
           'sent: ${formatBytes(_totalSent)}/${formatBytes(_totalBytes)}). '
           'The connection may have stalled.',
@@ -341,16 +380,21 @@ class ReceivedFile {
   final String name;
   final int size;
   final String type;
-  final Uint8List data;
+  final Uint8List? _data;
+  final String? path;
   final String hash;
+
+  /// Loads the file only when a caller explicitly requests in-memory bytes.
+  Uint8List get data => _data ?? File(path!).readAsBytesSync();
 
   ReceivedFile({
     required this.name,
     required this.size,
     required this.type,
-    required this.data,
+    Uint8List? data,
+    this.path,
     required this.hash,
-  });
+  }) : _data = data;
 }
 
 class FileReceiver {
@@ -360,7 +404,9 @@ class FileReceiver {
   final _sendCounter = CounterManager();
   bool _cancelled = false;
   FileManifest? _manifest;
-  final Map<int, Map<int, Uint8List>> _fileBuffers = {};
+  final Map<int, Set<int>> _fileChunks = {};
+  final Map<int, File> _filePaths = {};
+  final Map<int, RandomAccessFile> _fileHandles = {};
   final Map<int, int> _fileBytesReceived = {};
   int _totalBytes = 0;
   int _totalReceived = 0;
@@ -374,7 +420,8 @@ class FileReceiver {
 
   /// Called when all chunks have been received and verification begins.
   /// Passes (fileIndex, totalFiles) for each file being verified.
-  void Function(int fileIndex, int totalFiles)? onVerifyProgressCb;
+  void Function(int fileIndex, int totalFiles, int bytesVerified, int totalBytes)?
+  onVerifyProgressCb;
   Future<void> Function(List<ReceivedFile>)? onCompleteCb;
   void Function()? onAwaitingConfirmationCb;
   void Function(List<ReceivedFile>)? onVerifiedCb;
@@ -386,7 +433,10 @@ class FileReceiver {
     : _transport = transport,
       _keys = keys;
 
-  void cancel() => _cancelled = true;
+  void cancel() {
+    _cancelled = true;
+    unawaited(_closeFileHandles());
+  }
 
   Future<void> sendAccept() async {
     _startTime = DateTime.now();
@@ -468,7 +518,11 @@ class FileReceiver {
           _handleManifest(result.plaintext);
           break;
         case FrameType.fileChunk:
-          _handleChunk(result.fileIndex, result.chunkIndex, result.plaintext);
+          await _handleChunk(
+            result.fileIndex,
+            result.chunkIndex,
+            result.plaintext,
+          );
           break;
         case FrameType.done:
           onLog?.call(
@@ -521,7 +575,11 @@ class FileReceiver {
     onManifestCb?.call(_manifest!);
   }
 
-  void _handleChunk(int fileIndex, int chunkIndex, Uint8List plaintext) {
+  Future<void> _handleChunk(
+    int fileIndex,
+    int chunkIndex,
+    Uint8List plaintext,
+  ) async {
     if (_manifest == null) {
       onLog?.call(
         'Received chunk (file=$fileIndex, chunk=$chunkIndex) '
@@ -530,8 +588,20 @@ class FileReceiver {
       return;
     }
 
-    _fileBuffers.putIfAbsent(fileIndex, () => {});
-    _fileBuffers[fileIndex]![chunkIndex] = Uint8List.fromList(plaintext);
+    final file = _filePaths.putIfAbsent(
+      fileIndex,
+      () => File(
+        '${Directory.systemTemp.path}/filebeam_receive_${DateTime.now().microsecondsSinceEpoch}_$fileIndex',
+      ),
+    );
+    var handle = _fileHandles[fileIndex];
+    if (handle == null) {
+      handle = await file.open(mode: FileMode.write);
+      _fileHandles[fileIndex] = handle;
+    }
+    await handle.setPosition(chunkIndex * chunkSize);
+    await handle.writeFrom(plaintext);
+    _fileChunks.putIfAbsent(fileIndex, () => <int>{}).add(chunkIndex);
 
     final received = (_fileBytesReceived[fileIndex] ?? 0) + plaintext.length;
     _fileBytesReceived[fileIndex] = received;
@@ -560,6 +630,7 @@ class FileReceiver {
   }
 
   Future<void> _handleDone() async {
+    await _closeFileHandles();
     if (_manifest == null || _manifest!.isEmpty) {
       const message = 'Transfer arrived without a valid file manifest.';
       onLog?.call(message);
@@ -573,7 +644,7 @@ class FileReceiver {
       final entry = _manifest![i];
       final received = _fileBytesReceived[i] ?? 0;
       final expectedChunks = (entry.size + chunkSize - 1) ~/ chunkSize;
-      final gotChunks = _fileBuffers[i]?.length ?? 0;
+      final gotChunks = _fileChunks[i]?.length ?? 0;
       onLog?.call(
         'File $i (${entry.name}): '
         '${formatBytes(received)}/${formatBytes(entry.size)}, '
@@ -588,7 +659,7 @@ class FileReceiver {
       }
       if (gotChunks != expectedChunks) {
         final expectedIndices = List.generate(expectedChunks, (j) => j).toSet();
-        final gotIndices = _fileBuffers[i]?.keys.toSet() ?? {};
+        final gotIndices = _fileChunks[i] ?? <int>{};
         final missing = expectedIndices.difference(gotIndices).toList()..sort();
         onLog?.call('  Missing chunk indices: $missing');
       }
@@ -598,10 +669,21 @@ class FileReceiver {
       // Verify files one by one so the UI can show per-file progress.
       final total = _manifest!.length;
       final receivedFiles = <ReceivedFile>[];
+      var verifiedBytes = 0;
       for (var i = 0; i < total; i++) {
-        onVerifyProgressCb?.call(i, total);
+        onVerifyProgressCb?.call(i, total, verifiedBytes, _totalBytes);
         onLog?.call('Verifying ${_manifest![i].name}...');
-        final file = await _assembleAndVerify(i);
+        final file = await _assembleAndVerify(
+          i,
+          onHashProgress: (bytes) {
+            onVerifyProgressCb?.call(
+              i,
+              total,
+              verifiedBytes + bytes,
+              _totalBytes,
+            );
+          },
+        );
         if (file == null) {
           final message =
               'Verification failed for ${_manifest![i].name} '
@@ -612,10 +694,11 @@ class FileReceiver {
         }
         onLog?.call('Verified ${_manifest![i].name} OK');
         receivedFiles.add(file);
+        verifiedBytes += _manifest![i].size;
       }
 
       // Signal verification complete
-      onVerifyProgressCb?.call(total, total);
+      onVerifyProgressCb?.call(total, total, _totalBytes, _totalBytes);
       onLog?.call('All $total file(s) verified successfully');
 
       final lastFileIndex = _manifest!.length - 1;
@@ -634,9 +717,19 @@ class FileReceiver {
       );
 
       await onCompleteCb?.call(receivedFiles);
-      await _sendTransferResult(FrameType.transferComplete);
       _completedFiles = receivedFiles;
       onAwaitingConfirmationCb?.call();
+      try {
+        await _sendTransferResult(FrameType.transferComplete);
+      } catch (error) {
+        // The files are already verified and saved. A late channel close can
+        // prevent the final acknowledgement without invalidating those files.
+        onLog?.call(
+          'Files verified and saved, but the completion notice could not be '
+          'sent to the sender: $error',
+        );
+        onVerifiedCb?.call(_completedFiles);
+      }
     } catch (error) {
       final message = 'The received files could not be saved. $error';
       onLog?.call(message);
@@ -647,29 +740,45 @@ class FileReceiver {
 
   List<ReceivedFile> _completedFiles = [];
 
-  Future<ReceivedFile?> _assembleAndVerify(int i) async {
-    final entry = _manifest![i];
-    final chunkMap = _fileBuffers[i] ?? {};
-    // Sort chunks by their index to ensure correct order
-    final sortedKeys = chunkMap.keys.toList()..sort();
-    final totalLen = sortedKeys.fold<int>(0, (s, k) => s + chunkMap[k]!.length);
-    final data = Uint8List(totalLen);
-    var offset = 0;
-    for (final key in sortedKeys) {
-      final chunk = chunkMap[key]!;
-      data.setRange(offset, offset + chunk.length, chunk);
-      offset += chunk.length;
+  Future<void> _closeFileHandles() async {
+    final handles = _fileHandles.values.toList();
+    _fileHandles.clear();
+    for (final handle in handles) {
+      try {
+        await handle.close();
+      } catch (_) {}
     }
+  }
 
-    final hash = await computeFileHash(data);
-    if (hash != entry.hash) {
+  Future<ReceivedFile?> _assembleAndVerify(
+    int i, {
+    required void Function(int bytes) onHashProgress,
+  }) async {
+    final entry = _manifest![i];
+    var file = _filePaths[i];
+    if (file == null && entry.size == 0) {
+      file = File(
+        '${Directory.systemTemp.path}/filebeam_receive_${DateTime.now().microsecondsSinceEpoch}_$i',
+      );
+      await file.create(exclusive: true);
+      _filePaths[i] = file;
+    }
+    final totalLen = file == null ? 0 : await file.length();
+    final hash = file == null
+        ? ''
+        : await computeFileHashFromStream(
+            file.openRead(),
+            onProgress: onHashProgress,
+          );
+    if (hash != entry.hash || totalLen != entry.size) {
       // Build a concise, copyable diagnostic report
       final expectedChunks = (entry.size + chunkSize - 1) ~/ chunkSize;
-      final receivedChunks = chunkMap.length;
+      final chunkIndices = _fileChunks[i] ?? <int>{};
+      final receivedChunks = chunkIndices.length;
 
       // Detect missing & duplicate indices
       final expectedIndices = List.generate(expectedChunks, (j) => j).toSet();
-      final receivedIndices = chunkMap.keys.toSet();
+      final receivedIndices = chunkIndices;
       final missing = expectedIndices.difference(receivedIndices).toList()
         ..sort();
       final extra = receivedIndices.difference(expectedIndices).toList()
@@ -677,8 +786,8 @@ class FileReceiver {
 
       // Per-chunk sizes
       final chunkSizes = <String>[];
-      for (final k in sortedKeys) {
-        chunkSizes.add('$k:${chunkMap[k]!.length}');
+      for (final k in (chunkIndices.toList()..sort())) {
+        chunkSizes.add('$k:${math.min(chunkSize, math.max(0, totalLen - k * chunkSize))}');
       }
 
       // First 32 hex chars of each hash for quick visual comparison
@@ -691,7 +800,7 @@ class FileReceiver {
         ..writeln('--- INTEGRITY FAILURE ---')
         ..writeln('file: ${entry.name} (index $i)')
         ..writeln('manifest size: ${entry.size}')
-        ..writeln('assembled size: $totalLen')
+        ..writeln('received size: $totalLen')
         ..writeln('size match: ${totalLen == entry.size}')
         ..writeln('expected chunks: $expectedChunks')
         ..writeln('received chunks: $receivedChunks')
@@ -707,15 +816,11 @@ class FileReceiver {
       return null;
     }
 
-    // The assembled file now owns the verified bytes. Drop the per-chunk
-    // copies before processing the next file to limit peak memory use.
-    _fileBuffers.remove(i);
-
     return ReceivedFile(
       name: entry.name,
       size: entry.size,
       type: entry.type,
-      data: data,
+      path: file!.path,
       hash: hash,
     );
   }
