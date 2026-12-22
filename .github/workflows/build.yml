@@ -141,6 +141,13 @@ jobs:
           cp -R build/ios/iphoneos/Runner.app Payload/
           zip -qr "dist/FileBeam-${{ needs.version.outputs.tag }}-unsigned.ipa" Payload
 
+      - name: Generate AltStore Classic source
+        run: |
+          python3 .github/scripts/generate_altstore_source.py \
+            "dist/FileBeam-${{ needs.version.outputs.tag }}-unsigned.ipa" \
+            "${{ github.repository }}" "${{ needs.version.outputs.tag }}" \
+            dist/FileBeam-AltStore.json
+
       - uses: actions/upload-artifact@v4
         with:
           name: ios
@@ -150,7 +157,7 @@ jobs:
   # ───────────────────────── GitHub Release ──────────────────
   release:
     name: Publish GitHub Release
-    if: always() && github.event_name != 'pull_request' && (needs.android.result == 'success' || needs.ios.result == 'success')
+    if: always() && github.event_name != 'pull_request' && needs.android.result == 'success' && needs.ios.result == 'success'
     needs: [version, android, ios]
     runs-on: ubuntu-latest
     permissions:

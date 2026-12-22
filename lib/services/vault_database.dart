@@ -65,9 +65,9 @@ class VaultDatabase extends _$VaultDatabase {
 
   // ─── Vault items CRUD ───
 
-  Future<List<VaultItem>> getAllItems() =>
-      (select(vaultItems)..orderBy([(t) => OrderingTerm.desc(t.addedToVault)]))
-          .get();
+  Future<List<VaultItem>> getAllItems() => (select(
+    vaultItems,
+  )..orderBy([(t) => OrderingTerm.desc(t.addedToVault)])).get();
 
   Future<int> insertItem(VaultItemsCompanion entry) =>
       into(vaultItems).insert(entry);
@@ -75,23 +75,25 @@ class VaultDatabase extends _$VaultDatabase {
   Future<void> deleteItem(int itemId) =>
       (delete(vaultItems)..where((t) => t.id.equals(itemId))).go();
 
+  Future<void> updateItemPath(int itemId, String path) =>
+      (update(vaultItems)..where((t) => t.id.equals(itemId))).write(
+        VaultItemsCompanion(vaultPath: Value(path)),
+      );
+
   Future<void> deleteAllItems() => delete(vaultItems).go();
 
   // ─── Vault config (password hash + salt) ───
 
   Future<String?> getConfigValue(String configKey) async {
-    final row = await (select(vaultConfig)
-          ..where((t) => t.key.equals(configKey)))
-        .getSingleOrNull();
+    final row = await (select(
+      vaultConfig,
+    )..where((t) => t.key.equals(configKey))).getSingleOrNull();
     return row?.value;
   }
 
   Future<void> setConfigValue(String configKey, String configValue) =>
       into(vaultConfig).insertOnConflictUpdate(
-        VaultConfigCompanion(
-          key: Value(configKey),
-          value: Value(configValue),
-        ),
+        VaultConfigCompanion(key: Value(configKey), value: Value(configValue)),
       );
 
   Future<void> deleteConfigValue(String configKey) =>

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'app_storage_paths.dart';
+
 class TransferRecord {
   final String id;
   final String fileName;
@@ -27,17 +29,24 @@ class TransferRecord {
     'fileSize': fileSize,
     'direction': direction,
     'timestamp': timestamp.toIso8601String(),
-    'filePath': filePath,
+    'filePath': AppStoragePaths.relativeToFolder(filePath, 'transfers'),
   };
 
-  factory TransferRecord.fromJson(Map<String, dynamic> json) {
+  factory TransferRecord.fromJson(
+    Map<String, dynamic> json, {
+    required String documentsPath,
+  }) {
     return TransferRecord(
       id: json['id'] as String,
       fileName: json['fileName'] as String,
       fileSize: json['fileSize'] as int,
       direction: json['direction'] as String,
       timestamp: DateTime.parse(json['timestamp'] as String),
-      filePath: json['filePath'] as String?,
+      filePath: AppStoragePaths.resolve(
+        json['filePath'] as String?,
+        'transfers',
+        documentsPath,
+      ),
     );
   }
 
@@ -52,10 +61,24 @@ class HistoryService {
     final raw = prefs.getString(_key);
     if (raw == null) return [];
     final list = jsonDecode(raw) as List;
-    return list
-        .map((e) => TransferRecord.fromJson(e as Map<String, dynamic>))
-        .toList()
-      ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+    final documents = await getApplicationDocumentsDirectory();
+    final records = list
+        .map(
+          (e) => TransferRecord.fromJson(
+            e as Map<String, dynamic>,
+            documentsPath: documents.path,
+          ),
+        )
+        .toList();
+    // Persist legacy absolute paths as relative paths once they are rebased.
+    if (records.asMap().entries.any(
+      (entry) =>
+          (list[entry.key] as Map<String, dynamic>)['filePath'] !=
+          entry.value.toJson()['filePath'],
+    )) {
+      await _saveHistory(records);
+    }
+    return records..sort((a, b) => b.timestamp.compareTo(a.timestamp));
   }
 
   static Future<void> _saveHistory(List<TransferRecord> records) async {
