@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../services/auth_service.dart';
+import '../services/app_update_service.dart';
 import '../services/app_feedback.dart';
 import '../services/feature_flags.dart';
 import '../services/history_service.dart';
@@ -33,6 +36,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String _biometricLabel = 'Biometric unlock';
   bool _notificationsEnabled = false;
   bool _exportReceivedMedia = false;
+  bool _checkingForUpdate = false;
 
   @override
   void initState() {
@@ -94,6 +98,119 @@ class _SettingsScreenState extends State<SettingsScreen> {
         await openAppSettings();
         Future.delayed(const Duration(seconds: 1), _loadSettings);
       }
+    }
+  }
+
+  Future<void> _checkForUpdate() async {
+    if (_checkingForUpdate) return;
+    setState(() => _checkingForUpdate = true);
+    try {
+      final release = await AppUpdateService.check();
+      if (!mounted) return;
+      if (release == null && !Platform.isIOS) {
+        AppFeedback.show(
+          context,
+          message: 'FileBeam is up to date.',
+          type: FeedbackType.success,
+        );
+        return;
+      }
+      if (release != null &&
+          ((Platform.isAndroid && release.apkUrl == null) ||
+              (Platform.isIOS && !release.hasIos))) {
+        AppFeedback.show(
+          context,
+          message: 'The latest release has no update for this device.',
+          type: FeedbackType.error,
+        );
+        return;
+      }
+      final result = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(
+            release == null ? 'FileBeam is up to date' : 'Update available',
+          ),
+          content: Text(
+            release == null
+                ? 'Add the FileBeam source to AltStore Classic to receive future updates.'
+                : 'Version ${release.version} (build ${release.build}) is available. '
+                      '${Platform.isIOS ? 'Continue in AltStore Classic to install it.' : 'Download and install the update on this device.'}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Close'),
+            ),
+            if (Platform.isIOS && (release == null || release.hasIos))
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'source'),
+                child: const Text('Add AltStore source'),
+              ),
+            if (Platform.isIOS && release != null && release.hasIos)
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, 'altstore'),
+                child: const Text('Open AltStore'),
+              ),
+            if (Platform.isAndroid && release?.apkUrl != null)
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, 'android'),
+                child: const Text('Download update'),
+              ),
+          ],
+        ),
+      );
+      if (!mounted || result == null) return;
+      if (result == 'source' || result == 'altstore') {
+        await AppUpdateService.openAltStore(addSource: result == 'source');
+      } else if (result == 'android' && release != null) {
+        await _downloadUpdate(release);
+      }
+    } catch (error) {
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: error.toString().replaceFirst('Exception: ', ''),
+          type: FeedbackType.error,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _checkingForUpdate = false);
+    }
+  }
+
+  Future<void> _downloadUpdate(FileBeamRelease release) async {
+    final progress = ValueNotifier<double>(0);
+    final dialog = showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: const Text('Preparing update'),
+          content: ValueListenableBuilder<double>(
+            valueListenable: progress,
+            builder: (_, value, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LinearProgressIndicator(value: value > 0 ? value : null),
+                const SizedBox(height: 12),
+                Text('${(value * 100).round()}%'),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    try {
+      await AppUpdateService.installAndroid(
+        release,
+        (value) => progress.value = value,
+      );
+    } finally {
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      await dialog;
+      progress.dispose();
     }
   }
 
@@ -519,6 +636,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.8),
         ),
         const SizedBox(height: 20),
+        _sectionHeader('App', cs),
+        Card(
+          child: _tile(
+            cs: cs,
+            icon: Icons.system_update_alt_rounded,
+            title: _checkingForUpdate
+                ? 'Checking for updates…'
+                : 'Check for updates',
+            subtitle: 'Check the latest FileBeam release on GitHub',
+            onTap: _checkForUpdate,
+          ),
+        ),
+        const SizedBox(height: 22),
         _sectionHeader('Appearance', cs),
         Card(
           child: Padding(

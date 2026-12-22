@@ -5,6 +5,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:drift/drift.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'app_storage_paths.dart';
 import 'vault_crypto.dart';
 import 'vault_database.dart';
 
@@ -86,12 +87,35 @@ class VaultService {
 
   // ─── Items ───
 
-  static Future<List<VaultItem>> getItems() => _db.getAllItems();
+  static Future<List<VaultItem>> getItems() async {
+    final documents = await getApplicationDocumentsDirectory();
+    final items = await _db.getAllItems();
+    final resolved = <VaultItem>[];
+    for (final item in items) {
+      final relative = AppStoragePaths.relativeToFolder(
+        item.vaultPath,
+        '.vault',
+      )!;
+      if (relative != item.vaultPath) {
+        await _db.updateItemPath(item.id, relative);
+      }
+      resolved.add(
+        item.copyWith(
+          vaultPath: AppStoragePaths.resolve(
+            relative,
+            '.vault',
+            documents.path,
+          )!,
+        ),
+      );
+    }
+    return resolved;
+  }
 
   /// Removes all encrypted vault files and their item records. Keeps the vault
   /// password configuration so the user can continue using the empty vault.
   static Future<void> clearItems() async {
-    final items = await _db.getAllItems();
+    final items = await getItems();
     for (final item in items) {
       final file = File(item.vaultPath);
       if (await file.exists()) await file.delete();
@@ -138,11 +162,13 @@ class VaultService {
         direction: Value(direction),
         originalTimestamp: Value(originalTimestamp),
         addedToVault: Value(DateTime.now()),
-        vaultPath: Value(vaultPath),
+        vaultPath: Value(
+          AppStoragePaths.relativeToFolder(vaultPath, '.vault')!,
+        ),
       ),
     );
 
-    final items = await _db.getAllItems();
+    final items = await getItems();
     return items.firstWhere((item) => item.id == id);
   }
 
@@ -182,11 +208,13 @@ class VaultService {
         direction: const Value('imported'),
         originalTimestamp: Value(DateTime.now()),
         addedToVault: Value(DateTime.now()),
-        vaultPath: Value(vaultPath),
+        vaultPath: Value(
+          AppStoragePaths.relativeToFolder(vaultPath, '.vault')!,
+        ),
       ),
     );
 
-    final items = await _db.getAllItems();
+    final items = await getItems();
     return items.firstWhere((item) => item.id == id);
   }
 
@@ -228,7 +256,7 @@ class VaultService {
   }
 
   static Future<void> deleteItem(int id) async {
-    final items = await _db.getAllItems();
+    final items = await getItems();
     final item = items.firstWhere(
       (i) => i.id == id,
       orElse: () => throw StateError('not found'),
@@ -243,7 +271,7 @@ class VaultService {
   }
 
   static Future<void> clearVault() async {
-    final items = await _db.getAllItems();
+    final items = await getItems();
     for (final item in items) {
       final file = File(item.vaultPath);
       if (file.existsSync()) {
