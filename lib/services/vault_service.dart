@@ -6,6 +6,7 @@ import 'package:drift/drift.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'app_storage_paths.dart';
+import 'media_preview_service.dart';
 import 'vault_crypto.dart';
 import 'vault_database.dart';
 
@@ -119,6 +120,7 @@ class VaultService {
     for (final item in items) {
       final file = File(item.vaultPath);
       if (await file.exists()) await file.delete();
+      await MediaPreviewService.deleteVaultPreview(item.vaultPath);
     }
     await _db.deleteAllItems();
   }
@@ -154,6 +156,7 @@ class VaultService {
     final plainBytes = await sourceFile.readAsBytes();
     final encryptedBytes = await VaultCrypto.encrypt(plainBytes);
     await File(vaultPath).writeAsBytes(encryptedBytes);
+    await MediaPreviewService.saveVaultPreview(sourcePath, fileName, vaultPath);
 
     final id = await _db.insertItem(
       VaultItemsCompanion(
@@ -200,6 +203,7 @@ class VaultService {
     final plainBytes = await sourceFile.readAsBytes();
     final encryptedBytes = await VaultCrypto.encrypt(plainBytes);
     await File(vaultPath).writeAsBytes(encryptedBytes);
+    await MediaPreviewService.saveVaultPreview(sourcePath, fileName, vaultPath);
 
     final id = await _db.insertItem(
       VaultItemsCompanion(
@@ -267,6 +271,7 @@ class VaultService {
       await file.delete();
     }
 
+    await MediaPreviewService.deleteVaultPreview(item.vaultPath);
     await _db.deleteItem(id);
   }
 
@@ -277,6 +282,7 @@ class VaultService {
       if (file.existsSync()) {
         await file.delete();
       }
+      await MediaPreviewService.deleteVaultPreview(item.vaultPath);
     }
     await _db.deleteAllItems();
     await cleanupAllTempFiles();

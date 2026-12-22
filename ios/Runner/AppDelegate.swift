@@ -1,4 +1,5 @@
 import Flutter
+import AVFoundation
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
@@ -14,6 +15,9 @@ import UniformTypeIdentifiers
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "FileBeamMediaThumbnail") {
+      FileBeamMediaThumbnail.register(with: registrar)
+    }
     guard let registrar = engineBridge.pluginRegistry.registrar(
       forPlugin: "FileBeamGalleryPicker"
     ) else {
@@ -148,5 +152,39 @@ private final class FileBeamGalleryPicker: NSObject, FlutterPlugin, PHPickerView
     let callback = pendingResult
     pendingResult = nil
     callback?(value)
+  }
+}
+
+private final class FileBeamMediaThumbnail: NSObject, FlutterPlugin {
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: "com.filebeam/media_thumbnail",
+      binaryMessenger: registrar.messenger()
+    )
+    registrar.addMethodCallDelegate(FileBeamMediaThumbnail(), channel: channel)
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard call.method == "video",
+          let args = call.arguments as? [String: Any],
+          let path = args["path"] as? String else {
+      result(nil)
+      return
+    }
+    DispatchQueue.global(qos: .utility).async {
+      let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+      let generator = AVAssetImageGenerator(asset: asset)
+      generator.appliesPreferredTrackTransform = true
+      generator.maximumSize = CGSize(width: 112, height: 112)
+      let image = try? generator.copyCGImage(at: .zero, actualTime: nil)
+      let data = image.flatMap { UIImage(cgImage: $0).pngData() }
+      DispatchQueue.main.async {
+        if let data = data {
+          result(FlutterStandardTypedData(bytes: data))
+        } else {
+          result(nil)
+        }
+      }
+    }
   }
 }
