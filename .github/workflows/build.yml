@@ -1,6 +1,6 @@
 name: Release
 
-# Every merge (push) to main: test, build Android + iOS, publish a GitHub Release.
+# Every push to main: test, build Android, publish the release. iOS follows separately.
 # Pull requests: analyze + test only (no build/release).
 on:
   push:
@@ -109,58 +109,11 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # ────────────────────────── iOS ────────────────────────────
-  ios:
-    name: Build iOS
-    if: github.event_name != 'pull_request'
-    needs: [version, test]
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
-
-      - name: Decode Firebase config files
-        run: |
-          echo "${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}" | base64 --decode > ios/Runner/GoogleService-Info.plist
-          echo "${{ secrets.FIREBASE_OPTIONS_DART }}" | base64 --decode > lib/firebase_options.dart
-
-      - run: flutter pub get
-      - run: dart run build_runner build
-
-      - name: Build unsigned iOS app
-        run: |
-          flutter build ios --release --no-codesign \
-            --build-name=${{ needs.version.outputs.name }} \
-            --build-number=${{ needs.version.outputs.build }}
-
-      - name: Package .ipa
-        run: |
-          mkdir -p dist Payload
-          cp -R build/ios/iphoneos/Runner.app Payload/
-          zip -qr "dist/FileBeam-${{ needs.version.outputs.tag }}-unsigned.ipa" Payload
-
-      - name: Generate AltStore Classic source
-        run: |
-          python3 .github/scripts/generate_altstore_source.py \
-            "dist/FileBeam-${{ needs.version.outputs.tag }}-unsigned.ipa" \
-            "${{ github.repository }}" "${{ needs.version.outputs.tag }}" \
-            dist/FileBeam-AltStore.json
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ios
-          path: dist/*
-          if-no-files-found: error
-
   # ───────────────────────── GitHub Release ──────────────────
   release:
-    name: Publish GitHub Release
-    if: always() && github.event_name != 'pull_request' && needs.android.result == 'success' && needs.ios.result == 'success'
-    needs: [version, android, ios]
+    name: Publish Android release
+    if: always() && github.event_name != 'pull_request' && needs.android.result == 'success'
+    needs: [version, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -211,14 +164,8 @@ jobs:
           name: android
           path: dist
 
-      - uses: actions/download-artifact@v4
-        if: needs.ios.result == 'success'
-        with:
-          name: ios
-          path: dist
-
-      - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Android checksums
+        run: cd dist && sha256sum *.apk > SHA256SUMS-android.txt
 
       - uses: softprops/action-gh-release@v2
         with:
@@ -229,10 +176,7 @@ jobs:
           make_latest: "true"
           body: |
             ## Downloads
-            | Platform | File |
-            | --- | --- |
-            | Android (install directly) | `FileBeam-${{ needs.version.outputs.tag }}.apk` |
-            | iOS (unsigned, sideload or re-sign) | `FileBeam-${{ needs.version.outputs.tag }}-unsigned.ipa` |
+            Android APK is available immediately. The iOS IPA and AltStore source are added when the iOS build finishes successfully.
 
-            Verify downloads with `SHA256SUMS.txt`.
+            Verify the APK with `SHA256SUMS-android.txt` and the iOS files with `SHA256SUMS-ios.txt`.
           files: dist/*
