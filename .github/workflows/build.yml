@@ -15,7 +15,7 @@ permissions:
 # One release at a time; a newer merge doesn't cancel one already publishing.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  queue: max
 
 env:
   FLUTTER_VERSION: "3.50.1"
@@ -24,7 +24,7 @@ env:
 jobs:
   version:
     name: Resolve version
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       name: ${{ steps.v.outputs.name }}
@@ -32,10 +32,12 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: v
         run: |
-          name=$(grep -E '^version:' pubspec.yaml | sed -E 's/version:[[:space:]]*([^+]+).*/\1/' | tr -d '[:space:]')
-          build=${{ github.run_number }}
+          build="${{ github.run_number }}"
+          name=$(python3 .github/scripts/release_version.py resolve "$build")
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "tag=v$name-build.$build" >> "$GITHUB_OUTPUT"
@@ -163,6 +165,46 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Save release version to main
+        id: version_commit
+        env:
+          RELEASE_NAME: ${{ needs.version.outputs.name }}
+          RELEASE_BUILD: ${{ needs.version.outputs.build }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" > /dev/null; then
+            exit 0
+          fi
+          python3 .github/scripts/release_version.py write-version "$RELEASE_NAME" "$RELEASE_BUILD"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet -- pubspec.yaml; then
+            git add pubspec.yaml
+            git commit -m "Bump version to $RELEASE_NAME+$RELEASE_BUILD"
+          fi
+          sha=$(git rev-parse HEAD)
+          current=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$current" = "$GITHUB_SHA" ]; then
+            if git push origin HEAD:refs/heads/main; then
+              echo "sha=$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            current=$(git ls-remote origin refs/heads/main | cut -f1)
+            if [ "$current" = "$GITHUB_SHA" ]; then
+              echo "::error::Could not push the version commit to main."
+              exit 1
+            fi
+          fi
+          # A newer push must never be overwritten. Keep this release's
+          # versioned commit reachable through its tag.
+          git tag "$RELEASE_TAG" "$sha"
+          git push origin "refs/tags/$RELEASE_TAG"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "::warning::Main advanced during the build. A later release will sync pubspec.yaml."
+
       - uses: actions/download-artifact@v4
         if: needs.android.result == 'success'
         with:
@@ -181,7 +223,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ steps.version_commit.outputs.sha }}
           name: FileBeam ${{ needs.version.outputs.name }} (build ${{ needs.version.outputs.build }})
           generate_release_notes: true
           make_latest: "true"

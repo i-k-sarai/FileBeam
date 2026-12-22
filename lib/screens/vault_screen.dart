@@ -8,11 +8,15 @@ import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 
 import '../services/app_feedback.dart';
+import '../services/recycle_bin_service.dart';
+import '../services/recycle_bin_maintenance.dart';
 import '../services/vault_crypto.dart';
 import '../services/vault_database.dart';
 import '../services/vault_service.dart';
 import '../transfer.dart';
 import '../widgets/media_viewer.dart';
+import '../widgets/file_thumbnail.dart';
+import '../widgets/recycle_bin_screen.dart';
 import '../widgets/apple_back_button.dart';
 
 class VaultScreen extends StatefulWidget {
@@ -43,6 +47,7 @@ class _VaultScreenState extends State<VaultScreen> {
     _passwordController.dispose();
     _confirmController.dispose();
     VaultService.cleanupAllTempFiles();
+    FileThumbnail.clearVaultCache();
     super.dispose();
   }
 
@@ -81,16 +86,28 @@ class _VaultScreenState extends State<VaultScreen> {
   }
 
   Future<void> _loadItems() async {
+    await _purgeExpired();
     final items = await VaultService.getItems();
+    final deleted = await RecycleBinService.entries(RecycleBinScope.vault);
     if (!mounted) return;
     setState(() {
-      _items = items;
+      _items = items
+          .where((item) => !deleted.containsKey(item.id.toString()))
+          .toList();
       _state = _VaultState.unlocked;
       _error = null;
     });
   }
 
-  static const _imageExts = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic'};
+  static const _imageExts = {
+    'jpg',
+    'jpeg',
+    'png',
+    'gif',
+    'webp',
+    'bmp',
+    'heic',
+  };
   static const _videoExts = {'mp4', 'mov', 'avi', 'mkv', 'webm', '3gp'};
 
   String _ext(String name) =>
@@ -191,15 +208,11 @@ class _VaultScreenState extends State<VaultScreen> {
       }
       final result = await OpenFile.open(tempPath);
       if (result.type != ResultType.done && mounted) {
-        await SharePlus.instance.share(
-          ShareParams(files: [XFile(tempPath)]),
-        );
+        await SharePlus.instance.share(ShareParams(files: [XFile(tempPath)]));
       }
     } catch (_) {
       if (mounted && tempPath != null) {
-        await SharePlus.instance.share(
-          ShareParams(files: [XFile(tempPath)]),
-        );
+        await SharePlus.instance.share(ShareParams(files: [XFile(tempPath)]));
       }
     } finally {
       if (tempPath != null) {
@@ -213,48 +226,87 @@ class _VaultScreenState extends State<VaultScreen> {
   Future<void> _shareDecrypted(VaultItem item) async {
     final tempPath = await VaultService.decryptToTemp(item);
     if (tempPath == null) return;
-    await SharePlus.instance.share(
-      ShareParams(files: [XFile(tempPath)]),
-    );
+    await SharePlus.instance.share(ShareParams(files: [XFile(tempPath)]));
     Future.delayed(const Duration(seconds: 30), () {
       VaultService.cleanupTempFile(tempPath);
     });
   }
 
-  Future<void> _deleteItem(VaultItem item) async {
-    final cs = Theme.of(context).colorScheme;
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete from vault?'),
-        content: Text(
-          'This will permanently delete ${item.fileName}. This cannot be undone.',
+  Future<void> _deletePermanently(String id) async {
+    final itemId = int.parse(id);
+    final items = await VaultService.getItems();
+    if (items.any((item) => item.id == itemId)) {
+      await VaultService.deleteItem(itemId);
+    }
+    await RecycleBinService.remove(RecycleBinScope.vault, id);
+  }
+
+  Future<void> _purgeExpired() => RecycleBinMaintenance.purgeVault();
+
+  Future<List<RecycledFile>> _loadBin() async {
+    await _purgeExpired();
+    final deleted = await RecycleBinService.entries(RecycleBinScope.vault);
+    final items = await VaultService.getItems();
+    final files = [
+      for (final item in items)
+        if (deleted[item.id.toString()] != null)
+          RecycledFile(
+            id: item.id.toString(),
+            name: item.fileName,
+            path: item.vaultPath,
+            deletedAt: deleted[item.id.toString()]!,
+            vault: true,
+          ),
+    ];
+    files.sort((a, b) => b.deletedAt.compareTo(a.deletedAt));
+    return files;
+  }
+
+  Future<void> _openBin() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => RecycleBinScreen(
+          load: _loadBin,
+          restore: (id) => RecycleBinService.remove(RecycleBinScope.vault, id),
+          deletePermanently: _deletePermanently,
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: FilledButton.styleFrom(backgroundColor: cs.error),
-            child: const Text('Delete'),
-          ),
-        ],
       ),
     );
+    if (mounted) await _loadItems();
+  }
 
-    if (confirm == true) {
-      await VaultService.deleteItem(item.id);
-      await _loadItems();
-      if (mounted) {
-        AppFeedback.show(
-          context,
-          message: 'Removed ${item.fileName} from vault.',
-          type: FeedbackType.info,
-        );
-      }
-    }
+  void _showItemActions(VaultItem item) {
+    final cs = Theme.of(context).colorScheme;
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: ListTile(
+            leading: Icon(Icons.delete_outline, color: cs.error),
+            title: Text(
+              'Move to Recently Deleted',
+              style: TextStyle(color: cs.error),
+            ),
+            onTap: () async {
+              Navigator.pop(ctx);
+              await RecycleBinService.moveMany(RecycleBinScope.vault, [
+                item.id.toString(),
+              ]);
+              await _loadItems();
+              if (mounted) {
+                AppFeedback.show(
+                  context,
+                  message: 'Moved ${item.fileName} to Recently Deleted.',
+                  type: FeedbackType.info,
+                );
+              }
+            },
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _importFromGallery() async {
@@ -275,7 +327,8 @@ class _VaultScreenState extends State<VaultScreen> {
     if (mounted && imported > 0) {
       AppFeedback.show(
         context,
-        message: '$imported file${imported == 1 ? '' : 's'} '
+        message:
+            '$imported file${imported == 1 ? '' : 's'} '
             'copied to vault.',
         type: FeedbackType.success,
       );
@@ -296,7 +349,10 @@ class _VaultScreenState extends State<VaultScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => Padding(
           padding: EdgeInsets.fromLTRB(
-            20, 8, 20, MediaQuery.viewInsetsOf(ctx).bottom + 20,
+            20,
+            8,
+            20,
+            MediaQuery.viewInsetsOf(ctx).bottom + 20,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -348,9 +404,7 @@ class _VaultScreenState extends State<VaultScreen> {
               FilledButton(
                 onPressed: () async {
                   if (newController.text.length < 4) {
-                    setDialogState(
-                      () => error = 'Use at least 4 characters.',
-                    );
+                    setDialogState(() => error = 'Use at least 4 characters.');
                     return;
                   }
                   if (newController.text != confirmController.text) {
@@ -540,10 +594,7 @@ class _VaultScreenState extends State<VaultScreen> {
             ),
             if (_error != null) ...[
               const SizedBox(height: 10),
-              Text(
-                _error!,
-                style: TextStyle(color: cs.error, fontSize: 12),
-              ),
+              Text(_error!, style: TextStyle(color: cs.error, fontSize: 12)),
             ],
             const SizedBox(height: 24),
             SizedBox(
@@ -613,10 +664,7 @@ class _VaultScreenState extends State<VaultScreen> {
             ),
             if (_error != null) ...[
               const SizedBox(height: 10),
-              Text(
-                _error!,
-                style: TextStyle(color: cs.error, fontSize: 12),
-              ),
+              Text(_error!, style: TextStyle(color: cs.error, fontSize: 12)),
             ],
             const SizedBox(height: 24),
             SizedBox(
@@ -656,13 +704,15 @@ class _VaultScreenState extends State<VaultScreen> {
           ),
           const SizedBox(height: 6),
           Text(
-            'Move files here from your transfer history',
+            'Copy files here from your transfer history',
             style: TextStyle(
               fontSize: 12,
               color: cs.onSurface.withValues(alpha: 0.4),
             ),
             textAlign: TextAlign.center,
           ),
+          const SizedBox(height: 20),
+          RecycleBinTile(onTap: _openBin),
           _buildVaultSettings(cs),
         ],
       );
@@ -689,10 +739,10 @@ class _VaultScreenState extends State<VaultScreen> {
                 const SizedBox(height: 5),
                 Text(
                   '${_items.length} item${_items.length == 1 ? '' : 's'} in your vault',
-                  style: TextStyle(
-                    color: cs.onSurface.withValues(alpha: 0.6),
-                  ),
+                  style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
                 ),
+                const SizedBox(height: 14),
+                RecycleBinTile(onTap: _openBin),
               ],
             ),
           );
@@ -707,108 +757,58 @@ class _VaultScreenState extends State<VaultScreen> {
         final hasFile = File(item.vaultPath).existsSync();
         final isSent = item.direction == 'sent';
 
-        return Dismissible(
-          key: Key(item.id.toString()),
-          direction: DismissDirection.endToStart,
-          background: Card(
-            color: cs.error,
-            margin: const EdgeInsets.only(bottom: 10),
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: Padding(
-                padding: const EdgeInsets.only(right: 20),
-                child: Icon(Icons.delete, color: cs.onError),
-              ),
+        return Card(
+          margin: const EdgeInsets.only(bottom: 10),
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 15,
+              vertical: 7,
             ),
-          ),
-          confirmDismiss: (_) async {
-            return await showDialog<bool>(
-              context: context,
-              builder: (ctx) => AlertDialog(
-                title: const Text('Delete from vault?'),
-                content: Text(
-                  'Permanently delete ${item.fileName}?',
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(ctx, false),
-                    child: const Text('Cancel'),
-                  ),
-                  FilledButton(
-                    onPressed: () => Navigator.pop(ctx, true),
-                    style: FilledButton.styleFrom(backgroundColor: cs.error),
-                    child: const Text('Delete'),
+            leading: FileThumbnail(
+              fileName: item.fileName,
+              path: hasFile ? item.vaultPath : null,
+              vault: true,
+              fallback: _fileIcon(item.fileName),
+              color: cs.primary,
+            ),
+            title: Text(
+              item.fileName,
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Row(
+                children: [
+                  Icon(Icons.shield_outlined, size: 12, color: cs.primary),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      '${item.direction == 'imported'
+                          ? 'Imported'
+                          : isSent
+                          ? 'Sent'
+                          : 'Received'} · ${formatBytes(item.fileSize)} · ${_formatDate(item.addedToVault)}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurface.withValues(alpha: 0.56),
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ],
               ),
-            ) ?? false;
-          },
-          onDismissed: (_) async {
-            await VaultService.deleteItem(item.id);
-            await _loadItems();
-          },
-          child: Card(
-            margin: const EdgeInsets.only(bottom: 10),
-            clipBehavior: Clip.antiAlias,
-            child: ListTile(
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 15,
-                vertical: 7,
-              ),
-              leading: Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: cs.primaryContainer.withValues(alpha: 0.5),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Icon(
-                  _fileIcon(item.fileName),
-                  color: cs.primary,
-                  size: 23,
-                ),
-              ),
-              title: Text(
-                item.fileName,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                ),
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.shield_outlined,
-                      size: 12,
-                      color: cs.primary,
-                    ),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: Text(
-                        '${item.direction == 'imported' ? 'Imported' : isSent ? 'Sent' : 'Received'} · ${formatBytes(item.fileSize)} · ${_formatDate(item.addedToVault)}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: cs.onSurface.withValues(alpha: 0.56),
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              trailing: hasFile
-                  ? Icon(Icons.open_in_new_rounded, size: 19, color: cs.primary)
-                  : Icon(
-                      Icons.error_outline,
-                      size: 19,
-                      color: cs.onSurface.withValues(alpha: 0.3),
-                    ),
-              onTap: hasFile ? () => _openFile(item) : null,
-              onLongPress: () => _deleteItem(item),
             ),
+            trailing: hasFile
+                ? Icon(Icons.open_in_new_rounded, size: 19, color: cs.primary)
+                : Icon(
+                    Icons.error_outline,
+                    size: 19,
+                    color: cs.onSurface.withValues(alpha: 0.3),
+                  ),
+            onTap: hasFile ? () => _openFile(item) : null,
+            onLongPress: () => _showItemActions(item),
           ),
         );
       },
@@ -887,14 +887,15 @@ class _VaultImageViewer extends StatelessWidget {
             errorBuilder: (_, _, _) => Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.broken_image_outlined,
-                    size: 48, color: cs.onSurface.withValues(alpha: 0.4)),
+                Icon(
+                  Icons.broken_image_outlined,
+                  size: 48,
+                  color: cs.onSurface.withValues(alpha: 0.4),
+                ),
                 const SizedBox(height: 12),
                 Text(
                   'Unable to display image',
-                  style: TextStyle(
-                    color: cs.onSurface.withValues(alpha: 0.5),
-                  ),
+                  style: TextStyle(color: cs.onSurface.withValues(alpha: 0.5)),
                 ),
               ],
             ),
@@ -949,7 +950,10 @@ class _VaultVideoPlayerState extends State<_VaultVideoPlayer> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: MediaViewerAppBar(title: widget.fileName, onShare: widget.onShare),
+      appBar: MediaViewerAppBar(
+        title: widget.fileName,
+        onShare: widget.onShare,
+      ),
       body: _initialized
           ? FileBeamVideoStage(
               controller: _controller,

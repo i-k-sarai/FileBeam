@@ -11,6 +11,7 @@ import 'screens/home_screen.dart';
 import 'screens/lock_screen.dart';
 import 'screens/receiver_screen.dart';
 import 'services/auth_service.dart';
+import 'services/recycle_bin_maintenance.dart';
 import 'services/feature_flags.dart';
 import 'services/local_notification_service.dart';
 import 'services/user_service.dart';
@@ -26,6 +27,17 @@ void main() async {
   await FirebaseService.initialize();
   await FeatureFlags.initialize();
   await VaultDatabase.initialize();
+  // Expiration is processed when the app starts and when a bin is opened.
+  for (final purge in [
+    RecycleBinMaintenance.purgeHistory,
+    RecycleBinMaintenance.purgeVault,
+  ]) {
+    try {
+      await purge();
+    } catch (_) {
+      // Retry on the next bin access if storage is temporarily unavailable.
+    }
+  }
 
   // Set up FCM + local notifications
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
@@ -155,7 +167,10 @@ class _FileBeamAppState extends State<FileBeamApp> {
     if (type == 'transfer_request') {
       final sid = data['sid'] as String?;
       final secret = data['secret'] as String?;
-      if (sid != null && secret != null && sid.isNotEmpty && secret.isNotEmpty) {
+      if (sid != null &&
+          secret != null &&
+          sid.isNotEmpty &&
+          secret.isNotEmpty) {
         // Navigate directly to the receive screen
         _navKey.currentState?.popUntil((route) => route.isFirst);
         _navKey.currentState?.push(

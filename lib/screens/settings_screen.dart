@@ -9,6 +9,7 @@ import '../services/app_update_service.dart';
 import '../services/app_feedback.dart';
 import '../services/feature_flags.dart';
 import '../services/history_service.dart';
+import '../services/recycle_bin_service.dart';
 import '../services/media_preferences.dart';
 import '../services/vault_service.dart';
 import '../services/user_service.dart';
@@ -594,7 +595,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Clear History'),
         content: const Text(
-          'This will delete transfer history, saved files, and every file in your vault. This cannot be undone.',
+          'This will move transfer history, saved files, and vault items to their respective Recently Deleted sections for 30 days.',
         ),
         actions: [
           TextButton(
@@ -604,19 +605,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: FilledButton.styleFrom(backgroundColor: cs.error),
-            child: const Text('Clear All'),
+            child: const Text('Move all'),
           ),
         ],
       ),
     );
 
     if (confirm == true) {
-      await HistoryService.clearHistory();
-      await VaultService.clearItems();
+      final history = await HistoryService.getHistory();
+      final vault = await VaultService.getItems();
+      await RecycleBinService.moveMany(
+        RecycleBinScope.history,
+        history.map((r) => r.id),
+      );
+      await RecycleBinService.moveMany(
+        RecycleBinScope.vault,
+        vault.map((r) => r.id.toString()),
+      );
       if (mounted) {
         AppFeedback.show(
           context,
-          message: 'Transfer history cleared.',
+          message: 'Files moved to Recently Deleted.',
           type: FeedbackType.success,
         );
       }
@@ -837,8 +846,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 cs: cs,
                 icon: Icons.delete_outline,
                 title: 'Clear transfer history',
-                subtitle:
-                    'Delete transfer history, saved files, and vault contents',
+                subtitle: 'Move history and vault files to Recently Deleted',
                 onTap: _clearHistory,
                 iconColor: cs.error,
               ),
