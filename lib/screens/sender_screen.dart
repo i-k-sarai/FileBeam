@@ -225,7 +225,9 @@ class SenderScreenState extends State<SenderScreen> {
         await WidgetsBinding.instance.endOfFrame;
         var path = pickedFile.path;
         if (path == null) {
-          final tempDir = await Directory.systemTemp.createTemp('filebeam_pick_');
+          final tempDir = await Directory.systemTemp.createTemp(
+            'filebeam_pick_',
+          );
           final tempFile = File('${tempDir.path}/${pickedFile.name}');
           final sink = tempFile.openWrite();
           await sink.addStream(pickedFile.readAsByteStream());
@@ -447,9 +449,11 @@ class SenderScreenState extends State<SenderScreen> {
                 );
           hashedBytes += file.size;
           if (mounted) {
-            setState(() => _preparationPercent = totalHashBytes == 0
-                ? 100
-                : (hashedBytes * 100 / totalHashBytes).round());
+            setState(
+              () => _preparationPercent = totalHashBytes == 0
+                  ? 100
+                  : (hashedBytes * 100 / totalHashBytes).round(),
+            );
           }
           manifest.add(
             FileManifestEntry(
@@ -704,57 +708,64 @@ class SenderScreenState extends State<SenderScreen> {
       _secretBytes = base64urlDecode(secret);
 
       // Listen for session changes
-      _cleanupSub = onSessionChange(sid, (session) async {
-        if (!mounted) return;
-        if (session == null) {
-          setState(() {
-            _state = SenderState.error;
-            _error = 'Session was deleted.';
-          });
-          return;
-        }
-
-        if (session.status == 'joined' && !_peerCreated) {
-          _peerCreated = true;
-          setState(() => _state = SenderState.connecting);
-
-          _peer = PeerManager(
-            sid: sid,
-            uid: uid,
-            role: 'sender',
-            callbacks: PeerCallbacks(
-              onDataChannelOpen: _onDataChannelOpen,
-              onDataChannelClose: _onDataChannelClose,
-              onDataChannelMessage: _onDataChannelMessage,
-              onConnectionFailed: _onConnectionFailed,
-              onConnectionStateChange: (_) {},
-              onDiagnostic: _log.info,
-            ),
-          );
-
-          try {
-            await _peer!.createAsSender();
-          } catch (error) {
-            _log.error('Failed to create sender peer connection: $error');
-            await _failTransfer('WebRTC setup failed: $error');
+      _cleanupSub = onSessionChange(
+        sid,
+        (session) async {
+          if (!mounted) return;
+          if (session == null) {
+            setState(() {
+              _state = SenderState.error;
+              _error = 'Session was deleted.';
+            });
+            return;
           }
-        }
 
-        if (session.status == 'rejected' && mounted) {
-          _completionTimer?.cancel();
-          setState(() => _state = SenderState.rejected);
-          AppFeedback.show(
-            context,
-            message: 'The recipient declined this transfer.',
-            type: FeedbackType.info,
+          if (session.status == 'joined' && !_peerCreated) {
+            _peerCreated = true;
+            setState(() => _state = SenderState.connecting);
+
+            _peer = PeerManager(
+              sid: sid,
+              uid: uid,
+              role: 'sender',
+              callbacks: PeerCallbacks(
+                onDataChannelOpen: _onDataChannelOpen,
+                onDataChannelClose: _onDataChannelClose,
+                onDataChannelMessage: _onDataChannelMessage,
+                onConnectionFailed: _onConnectionFailed,
+                onConnectionStateChange: (_) {},
+                onDiagnostic: _log.info,
+              ),
+            );
+
+            try {
+              await _peer!.createAsSender();
+            } catch (error) {
+              _log.error('Failed to create sender peer connection: $error');
+              await _failTransfer('WebRTC setup failed: $error');
+            }
+          }
+
+          if (session.status == 'rejected' && mounted) {
+            _completionTimer?.cancel();
+            setState(() => _state = SenderState.rejected);
+            AppFeedback.show(
+              context,
+              message: 'The recipient declined this transfer.',
+              type: FeedbackType.info,
+            );
+          } else if (session.status == 'failed' &&
+              _state != SenderState.error) {
+            _failTransfer('The transfer failed on the recipient’s device.');
+          }
+        },
+        onError: (error, stackTrace) {
+          _log.error('Firestore session listener failed: $error');
+          _failTransfer(
+            'Signaling failed while waiting for the receiver: $error',
           );
-        } else if (session.status == 'failed' && _state != SenderState.error) {
-          _failTransfer('The transfer failed on the recipient’s device.');
-        }
-      }, onError: (error, stackTrace) {
-        _log.error('Firestore session listener failed: $error');
-        _failTransfer('Signaling failed while waiting for the receiver: $error');
-      });
+        },
+      );
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -1442,9 +1453,11 @@ class SenderScreenState extends State<SenderScreen> {
                   trailing: IconButton(
                     icon: Icon(Icons.close_rounded, size: 18, color: cs.error),
                     tooltip: 'Remove file',
-                    onPressed: _isPickingFiles ? null : () {
-                      setState(() => _files.removeAt(i));
-                    },
+                    onPressed: _isPickingFiles
+                        ? null
+                        : () {
+                            setState(() => _files.removeAt(i));
+                          },
                   ),
                   onTap: () => _previewFile(_files[i]),
                 ),

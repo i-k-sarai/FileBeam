@@ -24,7 +24,10 @@ class HistoryScreen extends StatefulWidget {
 
 class HistoryScreenState extends State<HistoryScreen> {
   List<TransferRecord> _records = [];
+  final Set<String> _selectedIds = <String>{};
   bool _loading = true;
+
+  bool get _selectionMode => _selectedIds.isNotEmpty;
 
   @override
   void initState() {
@@ -39,9 +42,36 @@ class HistoryScreenState extends State<HistoryScreen> {
     if (!mounted) return;
     setState(() {
       _records = records.where((r) => !deleted.containsKey(r.id)).toList();
+      _selectedIds.removeWhere(
+        (id) => !_records.any((record) => record.id == id),
+      );
       _loading = false;
     });
   }
+
+  void _startSelection(String id) {
+    setState(() => _selectedIds.add(id));
+  }
+
+  void _toggleSelection(String id) {
+    setState(() {
+      if (!_selectedIds.remove(id)) _selectedIds.add(id);
+    });
+  }
+
+  void _selectAll() {
+    setState(() {
+      if (_selectedIds.length == _records.length) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds
+          ..clear()
+          ..addAll(_records.map((record) => record.id));
+      }
+    });
+  }
+
+  void _cancelSelection() => setState(_selectedIds.clear);
 
   Future<void> _openFile(TransferRecord record) async {
     if (record.filePath == null) return;
@@ -83,18 +113,6 @@ class HistoryScreenState extends State<HistoryScreen> {
           ShareParams(files: [XFile(record.filePath!)]),
         );
       }
-    }
-  }
-
-  Future<void> _deleteRecord(TransferRecord record) async {
-    await RecycleBinService.moveMany(RecycleBinScope.history, [record.id]);
-    await reload();
-    if (mounted) {
-      AppFeedback.show(
-        context,
-        message: 'Moved ${record.fileName} to Recently Deleted.',
-        type: FeedbackType.info,
-      );
     }
   }
 
@@ -141,85 +159,57 @@ class HistoryScreenState extends State<HistoryScreen> {
     if (mounted) await reload();
   }
 
-  Future<void> _copyToVault(TransferRecord record) async {
-    if (record.filePath == null || !record.fileExists) {
-      if (mounted) {
-        AppFeedback.show(
-          context,
-          message: 'File not available to copy.',
-          type: FeedbackType.error,
-        );
+  Future<int> _moveRecordsToVault(Iterable<TransferRecord> records) async {
+    var moved = 0;
+    for (final record in records) {
+      if (record.filePath == null || !record.fileExists) continue;
+      final item = await VaultService.copyToVault(
+        fileName: record.fileName,
+        fileSize: record.fileSize,
+        direction: record.direction,
+        originalTimestamp: record.timestamp,
+        sourcePath: record.filePath!,
+      );
+      if (item != null) {
+        await HistoryService.deleteRecord(record.id);
+        moved++;
       }
-      return;
     }
+    return moved;
+  }
 
-    final item = await VaultService.copyToVault(
-      fileName: record.fileName,
-      fileSize: record.fileSize,
-      direction: record.direction,
-      originalTimestamp: record.timestamp,
-      sourcePath: record.filePath!,
-    );
-
-    if (item != null) {
-      if (mounted) {
-        AppFeedback.show(
-          context,
-          message: '${record.fileName} copied to vault.',
-          type: FeedbackType.success,
-        );
-      }
+  Future<void> _moveSelectedToVault() async {
+    final selected = _records
+        .where((record) => _selectedIds.contains(record.id))
+        .toList();
+    final moved = await _moveRecordsToVault(selected);
+    _selectedIds.clear();
+    await reload();
+    if (mounted) {
+      AppFeedback.show(
+        context,
+        message:
+            '$moved of ${selected.length} file${selected.length == 1 ? '' : 's'} moved to vault.',
+        type: moved == selected.length
+            ? FeedbackType.success
+            : FeedbackType.info,
+      );
     }
   }
 
-  void _showItemActions(TransferRecord record) {
-    final cs = Theme.of(context).colorScheme;
-    final vaultEnabled = FeatureFlags.isVaultEnabled;
-
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.open_in_new_rounded),
-                title: const Text('Open'),
-                enabled: record.fileExists,
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _openFile(record);
-                },
-              ),
-              if (vaultEnabled && record.fileExists)
-                ListTile(
-                  leading: Icon(Icons.shield_rounded, color: cs.primary),
-                  title: const Text('Copy to vault'),
-                  subtitle: const Text('Keep the original in transfer history'),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    _copyToVault(record);
-                  },
-                ),
-              ListTile(
-                leading: Icon(Icons.delete_outline, color: cs.error),
-                title: Text(
-                  'Move to Recently Deleted',
-                  style: TextStyle(color: cs.error),
-                ),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _deleteRecord(record);
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+  Future<void> _deleteSelected() async {
+    final ids = _selectedIds.toList();
+    await RecycleBinService.moveMany(RecycleBinScope.history, ids);
+    _selectedIds.clear();
+    await reload();
+    if (mounted) {
+      AppFeedback.show(
+        context,
+        message:
+            '${ids.length} file${ids.length == 1 ? '' : 's'} moved to Recently Deleted.',
+        type: FeedbackType.info,
+      );
+    }
   }
 
   void _showFileUnavailable(TransferRecord record) {
@@ -325,23 +315,59 @@ class HistoryScreenState extends State<HistoryScreen> {
         if (index == 0) {
           return Padding(
             padding: const EdgeInsets.only(bottom: 18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Your transfers',
-                  style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.8,
+            child: _selectionMode
+                ? Row(
+                    children: [
+                      IconButton(
+                        tooltip: 'Cancel selection',
+                        onPressed: _cancelSelection,
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                      Expanded(
+                        child: Text(
+                          '${_selectedIds.length} selected',
+                          style: Theme.of(context).textTheme.titleLarge
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Select all',
+                        onPressed: _selectAll,
+                        icon: const Icon(Icons.select_all_rounded),
+                      ),
+                      if (FeatureFlags.isVaultEnabled)
+                        IconButton(
+                          tooltip: 'Move to vault',
+                          onPressed: _moveSelectedToVault,
+                          icon: Icon(Icons.shield_rounded, color: cs.primary),
+                        ),
+                      IconButton(
+                        tooltip: 'Move to Recently Deleted',
+                        onPressed: _deleteSelected,
+                        icon: Icon(Icons.delete_outline, color: cs.error),
+                      ),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Your transfers',
+                        style: Theme.of(context).textTheme.headlineMedium
+                            ?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.8,
+                            ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        'Sent and received files, all in one place.',
+                        style: TextStyle(
+                          color: cs.onSurface.withValues(alpha: 0.6),
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  'Sent and received files, all in one place.',
-                  style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
-                ),
-              ],
-            ),
           );
         }
 
@@ -384,12 +410,17 @@ class HistoryScreenState extends State<HistoryScreen> {
                 horizontal: 15,
                 vertical: 7,
               ),
-              leading: FileThumbnail(
-                fileName: record.fileName,
-                path: hasFile ? record.filePath : null,
-                fallback: _fileIcon(record.fileName),
-                color: isSent ? cs.tertiary : cs.primary,
-              ),
+              leading: _selectionMode
+                  ? Checkbox(
+                      value: _selectedIds.contains(record.id),
+                      onChanged: (_) => _toggleSelection(record.id),
+                    )
+                  : FileThumbnail(
+                      fileName: record.fileName,
+                      path: hasFile ? record.filePath : null,
+                      fallback: _fileIcon(record.fileName),
+                      color: isSent ? cs.tertiary : cs.primary,
+                    ),
               title: Text(
                 record.fileName,
                 style: const TextStyle(
@@ -428,10 +459,14 @@ class HistoryScreenState extends State<HistoryScreen> {
                     ? cs.primary
                     : cs.onSurface.withValues(alpha: 0.3),
               ),
-              onTap: hasFile
+              onTap: _selectionMode
+                  ? () => _toggleSelection(record.id)
+                  : hasFile
                   ? () => _openFile(record)
                   : () => _showFileUnavailable(record),
-              onLongPress: () => _showItemActions(record),
+              onLongPress: () => _selectionMode
+                  ? _toggleSelection(record.id)
+                  : _startSelection(record.id),
             ),
           ),
         );
