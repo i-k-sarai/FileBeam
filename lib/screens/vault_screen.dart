@@ -31,10 +31,13 @@ enum _VaultState { loading, setup, locked, unlocked }
 class _VaultScreenState extends State<VaultScreen> {
   _VaultState _state = _VaultState.loading;
   List<VaultItem> _items = [];
+  final Set<int> _selectedIds = <int>{};
   final _passwordController = TextEditingController();
   final _confirmController = TextEditingController();
   String? _error;
   bool _obscure = true;
+
+  bool get _selectionMode => _selectedIds.isNotEmpty;
 
   @override
   void initState() {
@@ -94,6 +97,7 @@ class _VaultScreenState extends State<VaultScreen> {
       _items = items
           .where((item) => !deleted.containsKey(item.id.toString()))
           .toList();
+      _selectedIds.removeWhere((id) => !_items.any((item) => item.id == id));
       _state = _VaultState.unlocked;
       _error = null;
     });
@@ -241,6 +245,45 @@ class _VaultScreenState extends State<VaultScreen> {
     await RecycleBinService.remove(RecycleBinScope.vault, id);
   }
 
+  void _startSelection(int id) {
+    setState(() => _selectedIds.add(id));
+  }
+
+  void _toggleSelection(int id) {
+    setState(() {
+      if (!_selectedIds.remove(id)) _selectedIds.add(id);
+    });
+  }
+
+  void _selectAll() {
+    setState(() {
+      if (_selectedIds.length == _items.length) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds
+          ..clear()
+          ..addAll(_items.map((item) => item.id));
+      }
+    });
+  }
+
+  void _cancelSelection() => setState(_selectedIds.clear);
+
+  Future<void> _deleteSelected() async {
+    final ids = _selectedIds.map((id) => id.toString()).toList();
+    await RecycleBinService.moveMany(RecycleBinScope.vault, ids);
+    _selectedIds.clear();
+    await _loadItems();
+    if (mounted) {
+      AppFeedback.show(
+        context,
+        message:
+            '${ids.length} file${ids.length == 1 ? '' : 's'} moved to Recently Deleted.',
+        type: FeedbackType.info,
+      );
+    }
+  }
+
   Future<void> _purgeExpired() => RecycleBinMaintenance.purgeVault();
 
   Future<List<RecycledFile>> _loadBin() async {
@@ -273,40 +316,6 @@ class _VaultScreenState extends State<VaultScreen> {
       ),
     );
     if (mounted) await _loadItems();
-  }
-
-  void _showItemActions(VaultItem item) {
-    final cs = Theme.of(context).colorScheme;
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: ListTile(
-            leading: Icon(Icons.delete_outline, color: cs.error),
-            title: Text(
-              'Move to Recently Deleted',
-              style: TextStyle(color: cs.error),
-            ),
-            onTap: () async {
-              Navigator.pop(ctx);
-              await RecycleBinService.moveMany(RecycleBinScope.vault, [
-                item.id.toString(),
-              ]);
-              await _loadItems();
-              if (mounted) {
-                AppFeedback.show(
-                  context,
-                  message: 'Moved ${item.fileName} to Recently Deleted.',
-                  type: FeedbackType.info,
-                );
-              }
-            },
-          ),
-        ),
-      ),
-    );
   }
 
   Future<void> _importFromGallery() async {
@@ -501,18 +510,40 @@ class _VaultScreenState extends State<VaultScreen> {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        leading: fileBeamBackButton(context),
+        leading: _selectionMode
+            ? IconButton(
+                tooltip: 'Cancel selection',
+                onPressed: _cancelSelection,
+                icon: const Icon(Icons.close_rounded),
+              )
+            : fileBeamBackButton(context),
         title: Row(
           children: [
-            Icon(Icons.shield_rounded, color: cs.primary, size: 22),
-            const SizedBox(width: 8),
+            if (!_selectionMode) ...[
+              Icon(Icons.shield_rounded, color: cs.primary, size: 22),
+              const SizedBox(width: 8),
+            ],
             Text(
-              'Vault',
+              _selectionMode ? '${_selectedIds.length} selected' : 'Vault',
               style: Theme.of(context).textTheme.titleLarge
                   ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.4),
             ),
           ],
         ),
+        actions: _selectionMode
+            ? [
+                IconButton(
+                  tooltip: 'Select all',
+                  onPressed: _selectAll,
+                  icon: const Icon(Icons.select_all_rounded),
+                ),
+                IconButton(
+                  tooltip: 'Move to Recently Deleted',
+                  onPressed: _deleteSelected,
+                  icon: Icon(Icons.delete_outline, color: cs.error),
+                ),
+              ]
+            : null,
         backgroundColor: Theme.of(context).scaffoldBackgroundColor,
         scrolledUnderElevation: 0,
       ),
@@ -522,7 +553,7 @@ class _VaultScreenState extends State<VaultScreen> {
         _VaultState.locked => _buildLocked(),
         _VaultState.unlocked => _buildGallery(),
       },
-      floatingActionButton: _state == _VaultState.unlocked
+      floatingActionButton: _state == _VaultState.unlocked && !_selectionMode
           ? FloatingActionButton(
               onPressed: _importFromGallery,
               tooltip: 'Import from gallery',
@@ -765,13 +796,18 @@ class _VaultScreenState extends State<VaultScreen> {
               horizontal: 15,
               vertical: 7,
             ),
-            leading: FileThumbnail(
-              fileName: item.fileName,
-              path: hasFile ? item.vaultPath : null,
-              vault: true,
-              fallback: _fileIcon(item.fileName),
-              color: cs.primary,
-            ),
+            leading: _selectionMode
+                ? Checkbox(
+                    value: _selectedIds.contains(item.id),
+                    onChanged: (_) => _toggleSelection(item.id),
+                  )
+                : FileThumbnail(
+                    fileName: item.fileName,
+                    path: hasFile ? item.vaultPath : null,
+                    vault: true,
+                    fallback: _fileIcon(item.fileName),
+                    color: cs.primary,
+                  ),
             title: Text(
               item.fileName,
               style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
@@ -807,8 +843,14 @@ class _VaultScreenState extends State<VaultScreen> {
                     size: 19,
                     color: cs.onSurface.withValues(alpha: 0.3),
                   ),
-            onTap: hasFile ? () => _openFile(item) : null,
-            onLongPress: () => _showItemActions(item),
+            onTap: _selectionMode
+                ? () => _toggleSelection(item.id)
+                : hasFile
+                ? () => _openFile(item)
+                : null,
+            onLongPress: () => _selectionMode
+                ? _toggleSelection(item.id)
+                : _startSelection(item.id),
           ),
         );
       },

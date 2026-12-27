@@ -11,9 +11,9 @@ import '../services/feature_flags.dart';
 import '../services/history_service.dart';
 import '../services/recycle_bin_service.dart';
 import '../services/media_preferences.dart';
-import '../services/vault_service.dart';
 import '../services/user_service.dart';
 import 'auth_screen.dart';
+import 'storage_screen.dart';
 import 'vault_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -595,7 +595,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Clear History'),
         content: const Text(
-          'This will move transfer history, saved files, and vault items to their respective Recently Deleted sections for 30 days.',
+          'This will move transfer history and its saved files to Recently Deleted for 30 days. Vault items will remain untouched.',
         ),
         actions: [
           TextButton(
@@ -613,19 +613,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     if (confirm == true) {
       final history = await HistoryService.getHistory();
-      final vault = await VaultService.getItems();
       await RecycleBinService.moveMany(
         RecycleBinScope.history,
         history.map((r) => r.id),
       );
-      await RecycleBinService.moveMany(
-        RecycleBinScope.vault,
-        vault.map((r) => r.id.toString()),
-      );
       if (mounted) {
         AppFeedback.show(
           context,
-          message: 'Files moved to Recently Deleted.',
+          message:
+              'Transfer history moved to Recently Deleted. Vault unchanged.',
           type: FeedbackType.success,
         );
       }
@@ -647,14 +643,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 20),
         _sectionHeader('App', cs),
         Card(
-          child: _tile(
-            cs: cs,
-            icon: Icons.system_update_alt_rounded,
-            title: _checkingForUpdate
-                ? 'Checking for updates…'
-                : 'Check for updates',
-            subtitle: 'Check the latest FileBeam release on GitHub',
-            onTap: _checkForUpdate,
+          child: Column(
+            children: [
+              _tile(
+                cs: cs,
+                icon: _checkingForUpdate
+                    ? Icons.sync_rounded
+                    : Icons.system_update_alt_rounded,
+                title: _checkingForUpdate
+                    ? 'Checking for updates…'
+                    : 'Check for updates',
+                subtitle: 'Check the latest FileBeam release on GitHub',
+                onTap: _checkForUpdate,
+              ),
+              _tile(
+                cs: cs,
+                icon: Icons.storage_rounded,
+                title: 'Storage',
+                subtitle: 'Review your largest files outside the vault',
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const StorageScreen()),
+                ),
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 22),
@@ -846,7 +858,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 cs: cs,
                 icon: Icons.delete_outline,
                 title: 'Clear transfer history',
-                subtitle: 'Move history and vault files to Recently Deleted',
+                subtitle: 'Move history files to Recently Deleted',
                 onTap: _clearHistory,
                 iconColor: cs.error,
               ),
