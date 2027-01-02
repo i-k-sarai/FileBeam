@@ -78,6 +78,8 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: [version, test]
     runs-on: ubuntu-latest
+    # The permanent signing key is stored in this existing GitHub environment.
+    environment: android-side-by-side
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -112,10 +114,12 @@ jobs:
           BUILD_NAME: ${{ needs.version.outputs.name }}
           BUILD_CODE: ${{ needs.version.outputs.build }}
         run: |
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_SIGNING_CERT_SHA256" ]; then
-            echo "::error::Configure ANDROID_KEYSTORE_BASE64 and ANDROID_SIGNING_CERT_SHA256 for the existing Android signer."
-            exit 1
-          fi
+          for setting in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD ANDROID_SIGNING_CERT_SHA256; do
+            if [ -z "${!setting:-}" ]; then
+              echo "::error::Configure $setting in the android-side-by-side environment for the permanent Android signer."
+              exit 1
+            fi
+          done
           umask 077
           keystore=$(mktemp "$RUNNER_TEMP/filebeam-signing.XXXXXX")
           trap 'rm -f "$keystore"' EXIT
