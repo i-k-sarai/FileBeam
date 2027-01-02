@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/user_service.dart';
 import 'auth_screen.dart';
@@ -10,7 +11,6 @@ import 'history_screen.dart';
 import 'receiver_screen.dart';
 import 'sender_screen.dart';
 import 'settings_screen.dart';
-import '../signaling.dart';
 import '../services/app_feedback.dart';
 import '../widgets/apple_back_button.dart';
 
@@ -32,6 +32,7 @@ class HomeScreenState extends State<HomeScreen> {
   int _currentIndex = 0;
   int _pendingFriendRequests = 0;
   List<TransferNotification> _incomingTransfers = [];
+  final _dismissedTransfers = <String, Set<String>>{};
   StreamSubscription? _notifSub;
   StreamSubscription? _friendReqSub;
 
@@ -77,25 +78,64 @@ class HomeScreenState extends State<HomeScreen> {
 
   void _listenNotifications() {
     _notifSub?.cancel();
-    if (!UserService.isLoggedIn) {
+    final uid = UserService.currentUser?.uid;
+    if (uid == null || !UserService.isLoggedIn) {
       if (mounted) setState(() => _incomingTransfers = []);
       return;
     }
 
-    _notifSub = UserService.notificationStream().listen(
-      (snap) {
-        if (!mounted) return;
-        setState(() {
-          _incomingTransfers = snap.docs
+    _notifSub = UserService.notificationStream()
+        .asyncMap((snap) async {
+          final saved = await _readDismissedTransfers(uid);
+          return snap.docs
               .map(TransferNotification.fromDoc)
-              .where((notification) => notification.type == 'transfer_request')
+              .where(
+                (notification) =>
+                    notification.type == 'transfer_request' &&
+                    !saved.contains(notification.id),
+              )
               .toList();
-        });
-      },
-      onError: (e) {
-        debugPrint('Notification listener error: $e');
-      },
-    );
+        })
+        .listen(
+          (requests) {
+            if (!mounted || UserService.currentUser?.uid != uid) return;
+            final dismissed = _dismissedTransfers[uid];
+            setState(() {
+              _incomingTransfers = requests
+                  .where((request) => dismissed?.contains(request.id) != true)
+                  .toList();
+            });
+          },
+          onError: (e) {
+            debugPrint('Notification listener error: $e');
+          },
+        );
+  }
+
+  String _dismissalKey(String uid) => 'dismissedTransferRequests.$uid';
+
+  Future<Set<String>> _readDismissedTransfers(String uid) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getStringList(_dismissalKey(uid))?.toSet() ?? {};
+    } catch (_) {
+      debugPrint('Could not load local transfer dismissals.');
+      return {};
+    }
+  }
+
+  Future<void> _saveTransferDismissal(String uid, String id, bool save) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final key = _dismissalKey(uid);
+      final ids = prefs.getStringList(key)?.toSet() ?? <String>{};
+      final changed = save ? ids.add(id) : ids.remove(id);
+      if (changed && !await prefs.setStringList(key, ids.toList())) {
+        debugPrint('Could not save local transfer dismissals.');
+      }
+    } catch (_) {
+      debugPrint('Could not save local transfer dismissals.');
+    }
   }
 
   Future<void> allowTransfer(TransferNotification request) async {
@@ -132,32 +172,50 @@ class HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> denyTransfer(TransferNotification request) async {
-    final sid = request.data?['sid'] as String?;
-    if (sid == null) {
-      AppFeedback.show(
-        context,
-        message: 'This transfer request is incomplete.',
-        type: FeedbackType.error,
-      );
-      return;
-    }
+    final uid = UserService.currentUser?.uid;
+    if (uid == null) return;
+    final dismissed = _dismissedTransfers.putIfAbsent(uid, () => {});
+    if (!dismissed.add(request.id)) return;
 
+    setState(
+      () => _incomingTransfers.removeWhere((item) => item.id == request.id),
+    );
+    AppFeedback.show(
+      context,
+      message: 'Transfer request dismissed.',
+      type: FeedbackType.info,
+    );
+
+    await _saveTransferDismissal(uid, request.id, true);
+    if (UserService.currentUser?.uid != uid) return;
+    final sid = request.data?['sid'];
+    if (sid is String && sid.isNotEmpty && !sid.contains('/')) {
+      unawaited(_notifySenderOfDecline(sid, request.fromUid));
+    }
     try {
-      await updateSessionStatus(sid, 'rejected');
       await UserService.markNotificationRead(request.id);
-      if (mounted) {
-        AppFeedback.show(
-          context,
-          message: 'Transfer request declined.',
-          type: FeedbackType.info,
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        AppFeedback.show(
-          context,
-          message: 'Could not decline the request. Try again.',
-          type: FeedbackType.error,
+      await _saveTransferDismissal(uid, request.id, false);
+    } catch (_) {
+      debugPrint('Transfer request dismissal could not sync.');
+    }
+  }
+
+  Future<void> _notifySenderOfDecline(String sid, String senderUid) async {
+    final db = FirebaseFirestore.instance;
+    final ref = db.collection('sessions').doc(sid);
+    try {
+      await db.runTransaction((transaction) async {
+        final session = (await transaction.get(ref)).data();
+        if (session?['status'] == 'waiting' &&
+            session?['receiverUid'] == null &&
+            session?['senderUid'] == senderUid) {
+          transaction.update(ref, {'status': 'rejected'});
+        }
+      });
+    } on FirebaseException catch (error) {
+      if (error.code != 'permission-denied' && error.code != 'not-found') {
+        debugPrint(
+          'Transfer decline could not reach the sender: ${error.code}',
         );
       }
     }
