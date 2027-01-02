@@ -81,8 +81,16 @@ class _FileThumbnailState extends State<FileThumbnail> {
   @override
   Widget build(BuildContext context) {
     final ext = widget.fileName.split('.').last.toLowerCase();
-    final fallback = Center(
-      child: Icon(widget.fallback, color: widget.color, size: 23),
+    final colors = Theme.of(context).colorScheme;
+    final fallback = ColoredBox(
+      color: colors.primaryContainer,
+      child: Center(
+        child: Icon(
+          widget.fallback,
+          color: colors.onPrimaryContainer,
+          size: 21,
+        ),
+      ),
     );
     Widget image;
     if (!widget.vault &&
@@ -122,7 +130,7 @@ class _FileThumbnailState extends State<FileThumbnail> {
       );
     }
     return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
+      borderRadius: BorderRadius.circular(12),
       child: SizedBox(
         width: 48,
         height: 48,

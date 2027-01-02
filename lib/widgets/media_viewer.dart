@@ -16,9 +16,11 @@ class MediaViewerScreen extends StatefulWidget {
     required this.fileName,
   });
 
-  static bool canPreview(String name) {
+  static bool canPreview(String name) => isImage(name) || _isVideo(name);
+
+  static bool isImage(String name) {
     final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
-    return _imageExtensions.contains(ext) || _videoExtensions.contains(ext);
+    return _imageExtensions.contains(ext);
   }
 
   static bool _isVideo(String name) {

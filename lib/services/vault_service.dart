@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:drift/drift.dart';
@@ -9,15 +10,18 @@ import 'app_storage_paths.dart';
 import 'media_preview_service.dart';
 import 'vault_crypto.dart';
 import 'vault_database.dart';
+import 'vault_paths.dart';
 
 class VaultService {
   static final _sha256 = Sha256();
+  static final _random = Random.secure();
 
   static VaultDatabase get _db => VaultDatabase.instance;
 
   // ─── Password ───
 
   static Future<bool> isPasswordSet() async {
+    await VaultDatabase.initialize();
     final hash = await _db.getConfigValue('password_hash');
     return hash != null;
   }
@@ -66,49 +70,34 @@ class VaultService {
     return base64Encode(bytes);
   }
 
-  // ─── Vault directory ───
-
-  static Future<Directory> _vaultDir() async {
-    final dir = await getApplicationDocumentsDirectory();
-    final vault = Directory('${dir.path}/.vault');
-    if (!vault.existsSync()) {
-      vault.createSync(recursive: true);
-    }
-    return vault;
-  }
-
-  static Future<Directory> _tempDir() async {
-    final dir = await getTemporaryDirectory();
-    final tmp = Directory('${dir.path}/.vault_tmp');
-    if (!tmp.existsSync()) {
-      tmp.createSync(recursive: true);
-    }
-    return tmp;
-  }
-
-  // ─── Items ───
-
   static Future<List<VaultItem>> getItems() async {
-    final documents = await getApplicationDocumentsDirectory();
+    await VaultDatabase.initialize();
+    final directory = await VaultPaths.directory();
     final items = await _db.getAllItems();
     final resolved = <VaultItem>[];
     for (final item in items) {
       final relative = AppStoragePaths.relativeToFolder(
         item.vaultPath,
-        '.vault',
-      )!;
-      if (relative != item.vaultPath) {
-        await _db.updateItemPath(item.id, relative);
-      }
-      resolved.add(
-        item.copyWith(
-          vaultPath: AppStoragePaths.resolve(
-            relative,
-            '.vault',
-            documents.path,
-          )!,
-        ),
+        VaultPaths.directoryName,
       );
+      final parts = relative?.split('/');
+      if (parts == null ||
+          parts.length != 2 ||
+          parts.first != VaultPaths.directoryName ||
+          !parts.last.endsWith('.enc')) {
+        // Leave an invalid record on disk for recovery, but never resolve it
+        // to a file outside the private Vault directory.
+        continue;
+      }
+      final path = '${directory.path}/${parts.last}';
+      if (await FileSystemEntity.type(path, followLinks: false) ==
+          FileSystemEntityType.link) {
+        continue;
+      }
+      if (relative != item.vaultPath) {
+        await _db.updateItemPath(item.id, relative!);
+      }
+      resolved.add(item.copyWith(vaultPath: path));
     }
     return resolved;
   }
@@ -125,7 +114,7 @@ class VaultService {
     await _db.deleteAllItems();
   }
 
-  /// Copy a history file into the encrypted vault, preserving the original.
+  /// Store an encrypted copy. The caller controls the source file.
   static Future<VaultItem?> copyToVault({
     required String fileName,
     required int fileSize,
@@ -133,128 +122,150 @@ class VaultService {
     required DateTime originalTimestamp,
     required String sourcePath,
   }) async {
-    final sourceFile = File(sourcePath);
-    if (!sourceFile.existsSync()) return null;
+    await VaultDatabase.initialize();
+    final source = File(sourcePath);
+    if (!await source.exists()) return null;
 
-    final vault = await _vaultDir();
+    final directory = await VaultPaths.directory();
+    final storedName = List.generate(
+      16,
+      (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    final encrypted = File('${directory.path}/$storedName.enc');
+    final ciphertext = await VaultCrypto.encrypt(await source.readAsBytes());
+    final added = DateTime.now();
 
-    // Encrypted files are stored as <name>.enc
-    var storedName = '$fileName.enc';
-    var counter = 1;
-    while (File('${vault.path}/$storedName').existsSync()) {
-      final ext = fileName.contains('.') ? '.${fileName.split('.').last}' : '';
-      final base = fileName.contains('.')
-          ? fileName.substring(0, fileName.lastIndexOf('.'))
-          : fileName;
-      storedName = '$base ($counter)$ext.enc';
-      counter++;
-    }
-
-    final vaultPath = '${vault.path}/$storedName';
-
-    // Read → encrypt → write encrypted blob
-    final plainBytes = await sourceFile.readAsBytes();
-    final encryptedBytes = await VaultCrypto.encrypt(plainBytes);
-    await File(vaultPath).writeAsBytes(encryptedBytes);
-    await MediaPreviewService.saveVaultPreview(sourcePath, fileName, vaultPath);
-
-    final id = await _db.insertItem(
-      VaultItemsCompanion(
-        fileName: Value(fileName), // store original name for display
-        fileSize: Value(fileSize),
-        direction: Value(direction),
-        originalTimestamp: Value(originalTimestamp),
-        addedToVault: Value(DateTime.now()),
-        vaultPath: Value(
-          AppStoragePaths.relativeToFolder(vaultPath, '.vault')!,
+    late final int id;
+    try {
+      await encrypted.writeAsBytes(ciphertext, flush: true);
+      await MediaPreviewService.saveVaultPreview(
+        sourcePath,
+        fileName,
+        encrypted.path,
+      );
+      id = await _db.insertItem(
+        VaultItemsCompanion(
+          fileName: Value(fileName),
+          fileSize: Value(fileSize),
+          direction: Value(direction),
+          originalTimestamp: Value(originalTimestamp),
+          addedToVault: Value(added),
+          vaultPath: Value('${VaultPaths.directoryName}/$storedName.enc'),
         ),
-      ),
+      );
+    } catch (_) {
+      if (await encrypted.exists()) await encrypted.delete();
+      await MediaPreviewService.deleteVaultPreview(encrypted.path);
+      rethrow;
+    }
+    return VaultItem(
+      id: id,
+      fileName: fileName,
+      fileSize: fileSize,
+      direction: direction,
+      originalTimestamp: originalTimestamp,
+      addedToVault: added,
+      vaultPath: encrypted.path,
     );
-
-    final items = await getItems();
-    return items.firstWhere((item) => item.id == id);
   }
 
-  /// Copy a file from the device gallery into the vault (encrypts on disk).
+  /// Release only the gallery picker's app-owned copy after a successful import.
   static Future<VaultItem?> importFile({
     required String fileName,
     required String sourcePath,
   }) async {
-    final sourceFile = File(sourcePath);
-    if (!sourceFile.existsSync()) return null;
+    final source = File(sourcePath);
+    if (!await source.exists()) return null;
+    final item = await copyToVault(
+      fileName: fileName,
+      fileSize: await source.length(),
+      direction: 'imported',
+      originalTimestamp: DateTime.now(),
+      sourcePath: sourcePath,
+    );
+    if (item != null) {
+      try {
+        final temporary = await getTemporaryDirectory();
+        final root = await temporary.resolveSymbolicLinks();
+        final pickedPath = await source.resolveSymbolicLinks();
+        if (pickedPath.startsWith('$root${Platform.pathSeparator}')) {
+          await source.delete();
+        }
+      } on FileSystemException {
+        // The picker may already have cleaned its temporary file.
+      }
+    }
+    return item;
+  }
 
-    final fileSize = await sourceFile.length();
-    final vault = await _vaultDir();
-
-    var storedName = '$fileName.enc';
-    var counter = 1;
-    while (File('${vault.path}/$storedName').existsSync()) {
-      final ext = fileName.contains('.') ? '.${fileName.split('.').last}' : '';
-      final base = fileName.contains('.')
-          ? fileName.substring(0, fileName.lastIndexOf('.'))
-          : fileName;
-      storedName = '$base ($counter)$ext.enc';
-      counter++;
+  /// Media players and explicit exports can use an app-private, short-lived copy.
+  static Future<String?> decryptToTemp(
+    VaultItem item, {
+    bool forSharing = false,
+  }) async {
+    final file = File(item.vaultPath);
+    if (await FileSystemEntity.type(file.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return null;
     }
 
-    final vaultPath = '${vault.path}/$storedName';
-
-    // Read → encrypt → write
-    final plainBytes = await sourceFile.readAsBytes();
-    final encryptedBytes = await VaultCrypto.encrypt(plainBytes);
-    await File(vaultPath).writeAsBytes(encryptedBytes);
-    await MediaPreviewService.saveVaultPreview(sourcePath, fileName, vaultPath);
-
-    final id = await _db.insertItem(
-      VaultItemsCompanion(
-        fileName: Value(fileName),
-        fileSize: Value(fileSize),
-        direction: const Value('imported'),
-        originalTimestamp: Value(DateTime.now()),
-        addedToVault: Value(DateTime.now()),
-        vaultPath: Value(
-          AppStoragePaths.relativeToFolder(vaultPath, '.vault')!,
-        ),
-      ),
-    );
-
-    final items = await getItems();
-    return items.firstWhere((item) => item.id == id);
+    final plaintext = await VaultCrypto.decrypt(await file.readAsBytes());
+    final root = await VaultPaths.temporaryDirectory();
+    await root.create(recursive: true);
+    final lease = await root.createTemp('open-');
+    final name = item.fileName.replaceAll('\\', '/').split('/').last;
+    final safeName = name.isEmpty || name == '.' || name == '..'
+        ? 'file'
+        : name;
+    final leaseName = lease.uri.pathSegments
+        .where((part) => part.isNotEmpty)
+        .last;
+    final outputName = forSharing && Platform.isAndroid
+        ? '${VaultPaths.exportPrefix}$leaseName-$safeName'
+        : safeName;
+    try {
+      final copy = await File('${lease.path}/$outputName')
+          .writeAsBytes(plaintext);
+      return copy.path;
+    } catch (_) {
+      await lease.delete(recursive: true);
+      rethrow;
+    }
   }
 
-  /// Decrypt a vault item to a temporary file for viewing/sharing.
-  /// Returns the temp file path, or null if the encrypted file is missing.
-  /// Caller should delete the temp file after use via [cleanupTempFile].
-  static Future<String?> decryptToTemp(VaultItem item) async {
-    final encFile = File(item.vaultPath);
-    if (!encFile.existsSync()) return null;
-
-    final tmp = await _tempDir();
-    final tempPath = '${tmp.path}/${item.fileName}';
-
-    final encryptedBytes = await encFile.readAsBytes();
-    final plainBytes = await VaultCrypto.decrypt(encryptedBytes);
-    await File(tempPath).writeAsBytes(plainBytes);
-
-    return tempPath;
-  }
-
-  /// Remove a temporary decrypted file.
   static Future<void> cleanupTempFile(String path) async {
     final file = File(path);
-    if (file.existsSync()) {
-      await file.delete();
+    final lease = file.parent;
+    final root = await VaultPaths.temporaryDirectory();
+    if (lease.parent.path != root.path ||
+        !lease.uri.pathSegments
+            .where((part) => part.isNotEmpty)
+            .last
+            .startsWith('open-')) {
+      return;
+    }
+
+    if (await lease.exists()) await lease.delete(recursive: true);
+    final name = file.uri.pathSegments.last;
+    if (Platform.isAndroid && name.startsWith(VaultPaths.exportPrefix)) {
+      final cache = await VaultPaths.androidShareCache();
+      final staged = File('${cache.path}/$name');
+      if (await staged.exists()) await staged.delete();
     }
   }
 
-  /// Clean up all temp files from previous sessions.
+  /// Clear any decrypted scratch copies left by an earlier process.
   static Future<void> cleanupAllTempFiles() async {
-    final tmp = await _tempDir();
-    if (tmp.existsSync()) {
-      await for (final entity in tmp.list()) {
-        if (entity is File) {
-          await entity.delete();
-        }
+    final directory = await VaultPaths.temporaryDirectory();
+    if (await directory.exists()) await directory.delete(recursive: true);
+    if (!Platform.isAndroid) return;
+
+    final cache = await VaultPaths.androidShareCache();
+    if (!await cache.exists()) return;
+    await for (final entity in cache.list(followLinks: false)) {
+      if (entity is File &&
+          entity.uri.pathSegments.last.startsWith(VaultPaths.exportPrefix)) {
+        await entity.delete();
       }
     }
   }

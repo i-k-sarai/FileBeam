@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/app_feedback.dart';
+import '../widgets/filebeam_design.dart';
 import '../services/user_service.dart';
 import 'send_to_friend_screen.dart';
 
@@ -180,17 +181,6 @@ class FriendsScreenState extends State<FriendsScreen> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
           children: [
-            Text(
-              'Stay connected',
-              style: Theme.of(context).textTheme.headlineMedium
-                  ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.8),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Share files privately with people you know.',
-              style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
-            ),
-            const SizedBox(height: 22),
             TextField(
               controller: _searchCtrl,
               onChanged: (value) {
@@ -214,10 +204,10 @@ class FriendsScreenState extends State<FriendsScreen> {
                       )
                     : null,
                 filled: true,
-                fillColor: cs.surfaceContainerHighest.withValues(alpha: 0.65),
+                fillColor: cs.surfaceContainerHighest,
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(18),
-                  borderSide: BorderSide.none,
+                  borderSide: BorderSide(color: cs.outlineVariant),
                 ),
               ),
             ),
@@ -311,22 +301,11 @@ class FriendsScreenState extends State<FriendsScreen> {
                       context,
                       initials: _initials(request.fromDisplayName),
                       title: request.fromDisplayName,
-                      subtitle: '@${request.fromUsername}',
-                      action: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton.filledTonal(
-                            tooltip: 'Accept request',
-                            onPressed: () => _acceptRequest(request),
-                            icon: const Icon(Icons.check_rounded),
-                          ),
-                          const SizedBox(width: 4),
-                          IconButton(
-                            tooltip: 'Decline request',
-                            onPressed: () => _rejectRequest(request),
-                            icon: Icon(Icons.close_rounded, color: cs.error),
-                          ),
-                        ],
+                      subtitle: 'Friend request',
+                      leadingIcon: Icons.person_add_alt_1_outlined,
+                      action: TextButton(
+                        onPressed: () => _reviewRequest(request),
+                        child: const Text('Review'),
                       ),
                     );
                   }).toList(),
@@ -339,7 +318,7 @@ class FriendsScreenState extends State<FriendsScreen> {
                 Text(
                   '${_friends.length}',
                   style: TextStyle(
-                    color: cs.onSurface.withValues(alpha: 0.55),
+                    color: cs.onSurfaceVariant,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -367,7 +346,14 @@ class FriendsScreenState extends State<FriendsScreen> {
                       action: IconButton.filledTonal(
                         tooltip: 'Send files',
                         onPressed: () => _sendToFriend(friend),
-                        icon: const Icon(Icons.send_rounded, size: 18),
+                        style: IconButton.styleFrom(
+                          backgroundColor: cs.primaryContainer,
+                          foregroundColor: cs.onPrimaryContainer,
+                        ),
+                        icon: FileBeamTransferIcon(
+                          glyph: FileBeamTransferGlyph.sendFile,
+                          color: cs.onPrimaryContainer,
+                        ),
                       ),
                       onLongPress: () => _showFriendOptions(friend),
                     );
@@ -413,10 +399,7 @@ class FriendsScreenState extends State<FriendsScreen> {
                   const SizedBox(height: 3),
                   Text(
                     message,
-                    style: TextStyle(
-                      color: cs.onSurface.withValues(alpha: 0.6),
-                      fontSize: 13,
-                    ),
+                    style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13),
                   ),
                 ],
               ),
@@ -427,12 +410,49 @@ class FriendsScreenState extends State<FriendsScreen> {
     );
   }
 
+  Future<void> _reviewRequest(FriendRequest request) async {
+    final accepted = await showModalBottomSheet<bool>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        minimum: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 8,
+          children: [
+            FileBeamSummary(
+              title: request.fromDisplayName,
+              detail: '@${request.fromUsername} sent you a friend request.',
+            ),
+            const SizedBox(height: 4),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Accept request'),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Decline'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || accepted == null) return;
+    if (accepted) {
+      await _acceptRequest(request);
+    } else {
+      await _rejectRequest(request);
+    }
+  }
+
   Widget _personTile(
     BuildContext context, {
     required String initials,
     required String title,
     required String subtitle,
     required Widget action,
+    IconData? leadingIcon,
     VoidCallback? onLongPress,
   }) {
     final cs = Theme.of(context).colorScheme;
@@ -441,13 +461,12 @@ class FriendsScreenState extends State<FriendsScreen> {
       leading: CircleAvatar(
         backgroundColor: cs.primaryContainer,
         foregroundColor: cs.onPrimaryContainer,
-        child: Text(initials),
+        child: leadingIcon == null
+            ? Text(initials)
+            : Icon(leadingIcon, size: 20),
       ),
       title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
-      subtitle: Text(
-        subtitle,
-        style: TextStyle(color: cs.onSurface.withValues(alpha: 0.55)),
-      ),
+      subtitle: Text(subtitle, style: TextStyle(color: cs.onSurfaceVariant)),
       trailing: action,
       onLongPress: onLongPress,
     );

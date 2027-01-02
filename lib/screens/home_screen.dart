@@ -3,9 +3,7 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../services/transfer_log.dart';
 import '../services/user_service.dart';
-import '../widgets/log_viewer.dart';
 import 'auth_screen.dart';
 import 'friends_screen.dart';
 import 'history_screen.dart';
@@ -37,7 +35,6 @@ class HomeScreenState extends State<HomeScreen> {
   StreamSubscription? _notifSub;
   StreamSubscription? _friendReqSub;
 
-  final _senderKey = GlobalKey<SenderScreenState>();
   final _historyKey = GlobalKey<HistoryScreenState>();
   final _friendsKey = GlobalKey<FriendsScreenState>();
 
@@ -46,19 +43,10 @@ class HomeScreenState extends State<HomeScreen> {
     super.initState();
     _listenNotifications();
     _listenFriendRequests();
-    // Listen after first frame so the sender GlobalKey is attached.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _senderKey.currentState?.activeNotifier.addListener(_onSenderStateChanged);
-    });
-  }
-
-  void _onSenderStateChanged() {
-    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
-    _senderKey.currentState?.activeNotifier.removeListener(_onSenderStateChanged);
     _notifSub?.cancel();
     _friendReqSub?.cancel();
     super.dispose();
@@ -204,46 +192,22 @@ class HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final titleStyle = Theme.of(context).appBarTheme.titleTextStyle;
     final titles = ['Transfer', 'Friends', 'History', 'Settings'];
-
     return Scaffold(
       appBar: AppBar(
         leading: fileBeamBackButton(context),
-        title: Row(
-          children: [
-            Icon(Icons.bolt_rounded, color: cs.primary, size: 25),
-            const SizedBox(width: 8),
-            Text(
-              titles[_currentIndex],
-              style: Theme.of(context).textTheme.titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.4),
-            ),
-          ],
+        title: Text(
+          titles[_currentIndex],
+          overflow: TextOverflow.ellipsis,
+          style: titleStyle?.copyWith(fontSize: 28),
         ),
-        backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-        scrolledUnderElevation: 0,
         actions: [
-          // Transfer log icon when sender is in active transfer
-          if (_currentIndex == 0 &&
-              _senderKey.currentState != null &&
-              _senderKey.currentState!.isActiveTransfer)
-            ListenableBuilder(
-              listenable: _senderKey.currentState!.log,
-              builder: (ctx, _) => IconButton(
-                icon: Badge(
-                  isLabelVisible: _senderKey.currentState!.log.entries.any(
-                    (e) => e.level == LogLevel.error,
-                  ),
-                  smallSize: 8,
-                  child: const Icon(Icons.terminal_rounded, size: 20),
-                ),
-                tooltip: 'Transfer log',
-                onPressed: () => showTransferLog(
-                  context,
-                  _senderKey.currentState!.log,
-                ),
-              ),
+          if (_currentIndex == 2)
+            IconButton(
+              tooltip: 'Select transfers',
+              icon: const Icon(Icons.checklist_rounded),
+              onPressed: () => _historyKey.currentState?.startSelection(),
             ),
           // Only show login button if NOT logged in
           if (!UserService.isLoggedIn)
@@ -258,7 +222,6 @@ class HomeScreenState extends State<HomeScreen> {
         index: _currentIndex,
         children: [
           SenderScreen(
-            key: _senderKey,
             incomingRequests: _incomingTransfers,
             onAllowRequest: allowTransfer,
             onDenyRequest: denyTransfer,
@@ -295,8 +258,6 @@ class HomeScreenState extends State<HomeScreen> {
           }
         },
         labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        indicatorColor: cs.primaryContainer,
-        backgroundColor: Theme.of(context).colorScheme.surface,
         destinations: [
           NavigationDestination(
             icon: Icon(Icons.swap_horiz_outlined),

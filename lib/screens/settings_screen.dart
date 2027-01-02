@@ -12,6 +12,7 @@ import '../services/history_service.dart';
 import '../services/recycle_bin_service.dart';
 import '../services/media_preferences.dart';
 import '../services/user_service.dart';
+import '../widgets/apple_back_button.dart';
 import 'auth_screen.dart';
 import 'storage_screen.dart';
 import 'vault_screen.dart';
@@ -536,6 +537,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               FilledButton(
                 style: FilledButton.styleFrom(
                   backgroundColor: Theme.of(ctx).colorScheme.error,
+                  foregroundColor: Theme.of(ctx).colorScheme.onError,
                 ),
                 onPressed: () async {
                   final ok = await AuthService.verifyPassword(controller.text);
@@ -604,7 +606,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: FilledButton.styleFrom(backgroundColor: cs.error),
+            style: FilledButton.styleFrom(
+              backgroundColor: cs.error,
+              foregroundColor: cs.onError,
+            ),
             child: const Text('Move all'),
           ),
         ],
@@ -631,241 +636,264 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
       children: [
-        Text(
-          'Make it yours',
-          style: Theme.of(context).textTheme.headlineMedium
-              ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.8),
-        ),
-        const SizedBox(height: 20),
-        _sectionHeader('App', cs),
-        Card(
-          child: Column(
-            children: [
-              _tile(
-                cs: cs,
-                icon: _checkingForUpdate
-                    ? Icons.sync_rounded
-                    : Icons.system_update_alt_rounded,
-                title: _checkingForUpdate
-                    ? 'Checking for updates…'
-                    : 'Check for updates',
-                subtitle: 'Check the latest FileBeam release on GitHub',
-                onTap: _checkForUpdate,
-              ),
-              _tile(
-                cs: cs,
-                icon: Icons.storage_rounded,
-                title: 'Storage',
-                subtitle: 'Review your largest files outside the vault',
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => const StorageScreen()),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 22),
-        _sectionHeader('Appearance', cs),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      widget.themeMode == ThemeMode.light
-                          ? Icons.light_mode_rounded
-                          : Icons.dark_mode_rounded,
-                      color: cs.primary,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'App theme',
-                            style: TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            widget.themeMode == ThemeMode.system
-                                ? 'Following your device'
-                                : widget.themeMode == ThemeMode.dark
-                                ? 'Dark appearance'
-                                : 'Light appearance',
-                            style: TextStyle(
-                              color: cs.onSurface.withValues(alpha: 0.6),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                SegmentedButton<ThemeMode>(
-                  segments: const [
-                    ButtonSegment(
-                      value: ThemeMode.light,
-                      icon: Icon(Icons.light_mode_outlined),
-                      label: Text('Light'),
-                    ),
-                    ButtonSegment(
-                      value: ThemeMode.dark,
-                      icon: Icon(Icons.dark_mode_outlined),
-                      label: Text('Dark'),
-                    ),
-                    ButtonSegment(
-                      value: ThemeMode.system,
-                      icon: Icon(Icons.settings_suggest_outlined),
-                      label: Text('System'),
-                    ),
-                  ],
-                  selected: {widget.themeMode},
-                  onSelectionChanged: (selection) =>
-                      widget.onThemeModeChanged(selection.first),
-                ),
-              ],
+        _sectionHeader('Files', cs),
+        _settingsGroup([
+          _tile(
+            cs: cs,
+            icon: Icons.storage_rounded,
+            title: 'Storage',
+            subtitle: 'App files and temporary files',
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const StorageScreen()),
             ),
           ),
-        ),
-        const SizedBox(height: 22),
-        _sectionHeader('Notifications', cs),
-        Card(
-          child: _tile(
-            cs: cs,
-            icon: _notificationsEnabled
-                ? Icons.notifications_active_outlined
-                : Icons.notifications_off_outlined,
-            title: _notificationsEnabled
-                ? 'Notifications enabled'
-                : 'Enable notifications',
-            subtitle: _notificationsEnabled
-                ? 'Receiving transfer and friend request alerts'
-                : 'Get notified about transfers and friend requests',
-            onTap: _handleNotificationToggle,
-          ),
-        ),
-        const SizedBox(height: 22),
-        _sectionHeader('Security', cs),
-        Card(
-          child: Column(
-            children: [
-              _tile(
-                cs: cs,
-                icon: Icons.lock_outline,
-                title: _passwordSet ? 'Change password' : 'Set up password',
-                subtitle: _passwordSet
-                    ? 'App is password-protected'
-                    : 'Protect app with a password',
-                onTap: _passwordSet
-                    ? _showChangePasswordDialog
-                    : _showSetPasswordDialog,
-              ),
-              if (_passwordSet)
-                _tile(
-                  cs: cs,
-                  icon: Icons.lock_open,
-                  title: 'Remove password',
-                  subtitle: 'Disable password lock',
-                  onTap: _removePassword,
-                ),
-              if (_passwordSet && _biometricAvailable)
-                SwitchListTile(
-                  secondary: Icon(Icons.fingerprint, color: cs.primary),
-                  title: Text(_biometricLabel),
-                  subtitle: Text(
-                    _biometricEnabled ? 'Enabled' : 'Use biometrics to unlock',
-                    style: TextStyle(
-                      color: cs.onSurface.withValues(alpha: 0.6),
-                      fontSize: 12,
-                    ),
-                  ),
-                  value: _biometricEnabled,
-                  onChanged: _toggleBiometric,
-                ),
-            ],
-          ),
-        ),
-        if (FeatureFlags.isVaultEnabled) ...[
-          const SizedBox(height: 22),
-          _sectionHeader('Vault', cs),
-          Card(
-            child: _tile(
+          if (FeatureFlags.isVaultEnabled)
+            _tile(
               cs: cs,
               icon: Icons.shield_rounded,
               title: 'Vault',
-              subtitle: 'Access your hidden files',
+              subtitle: 'Private files and vault storage',
               onTap: () => Navigator.push(
                 context,
                 MaterialPageRoute(builder: (_) => const VaultScreen()),
               ),
             ),
-          ),
-        ],
-        const SizedBox(height: 22),
-        _sectionHeader('Account', cs),
-        Card(
-          child: _tile(
+        ]),
+        _sectionHeader('Preferences', cs),
+        _settingsGroup([
+          _tile(
             cs: cs,
-            icon: UserService.isLoggedIn ? Icons.logout : Icons.login,
-            title: UserService.isLoggedIn ? 'Log out' : 'Log in / Sign up',
-            subtitle: UserService.isLoggedIn
-                ? 'Signed in as ${UserService.currentUser?.email ?? "phone user"}'
-                : 'Create an account to add friends and send files',
-            onTap: () async {
-              if (UserService.isLoggedIn) {
-                await UserService.logout();
-                if (mounted) setState(() {});
-                return;
-              }
-              final result = await Navigator.push<bool>(
-                context,
-                MaterialPageRoute(builder: (_) => const AuthScreen()),
-              );
-              if (result == true && mounted) setState(() {});
+            icon: Icons.dark_mode_rounded,
+            title: 'Appearance',
+            subtitle: switch (widget.themeMode) {
+              ThemeMode.light => 'Light',
+              ThemeMode.dark => 'Dark',
+              ThemeMode.system => 'System',
             },
-            iconColor: UserService.isLoggedIn ? cs.error : null,
+            onTap: _chooseAppearance,
           ),
+          _tile(
+            cs: cs,
+            icon: _notificationsEnabled
+                ? Icons.notifications_active_outlined
+                : Icons.notifications_off_outlined,
+            title: 'Notifications',
+            subtitle: _notificationsEnabled
+                ? 'Transfer and friend alerts'
+                : 'Notifications disabled',
+            onTap: _handleNotificationToggle,
+          ),
+        ]),
+        _sectionHeader('Account & app', cs),
+        _settingsGroup([
+          _tile(
+            cs: cs,
+            icon: Icons.person_outline,
+            title: 'Account',
+            subtitle: UserService.isLoggedIn
+                ? 'Profile and sign-in'
+                : 'Log in or sign up',
+            onTap: _openAccount,
+          ),
+          _tile(
+            cs: cs,
+            icon: Icons.lock_outline,
+            title: 'Security',
+            subtitle: 'Password and biometrics',
+            onTap: _openSecurity,
+          ),
+          _tile(
+            cs: cs,
+            icon: Icons.system_update_alt_rounded,
+            title: _checkingForUpdate ? 'Checking for updates…' : 'App updates',
+            subtitle: 'Check for a new version',
+            onTap: _checkForUpdate,
+          ),
+        ]),
+        const SizedBox(height: 12),
+        _settingsGroup([
+          _tile(
+            cs: cs,
+            icon: Icons.storage_outlined,
+            title: 'Data controls',
+            subtitle: 'Export files and clear transfer history',
+            onTap: _openDataControls,
+          ),
+        ]),
+      ],
+    );
+  }
+
+  Widget _settingsGroup(List<Widget> items) => Card(
+    margin: EdgeInsets.zero,
+    clipBehavior: Clip.antiAlias,
+    child: Column(
+      children: [
+        for (final (i, item) in items.indexed) ...[
+          if (i > 0) const Divider(height: 1),
+          item,
+        ],
+      ],
+    ),
+  );
+
+  Future<void> _chooseAppearance() async {
+    final mode = await showModalBottomSheet<ThemeMode>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final (mode, icon, label) in [
+              (ThemeMode.light, Icons.light_mode_outlined, 'Light'),
+              (ThemeMode.dark, Icons.dark_mode_outlined, 'Dark'),
+              (ThemeMode.system, Icons.settings_suggest_outlined, 'System'),
+            ])
+              ListTile(
+                leading: Icon(icon),
+                title: Text(label),
+                selected: widget.themeMode == mode,
+                trailing: widget.themeMode == mode
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () => Navigator.pop(context, mode),
+              ),
+          ],
         ),
-        const SizedBox(height: 22),
-        _sectionHeader('Data', cs),
-        Card(
-          child: Column(
-            children: [
-              SwitchListTile(
-                secondary: const Icon(Icons.save_alt_rounded),
-                title: const Text('Export received files'),
-                subtitle: const Text(
-                  'Offer a device export after each receive. Files are also kept in FileBeam.',
-                ),
-                value: _exportReceivedMedia,
-                onChanged: (value) async {
-                  await MediaPreferences.setExportReceivedMedia(value);
-                  if (mounted) setState(() => _exportReceivedMedia = value);
+      ),
+    );
+    if (mounted && mode != null) widget.onThemeModeChanged(mode);
+  }
+
+  Future<void> _openAccount() async {
+    if (UserService.isLoggedIn) {
+      final logOut = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Account'),
+          content: Text(
+            UserService.currentUser?.email ?? 'Signed in with phone',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Close'),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Log out'),
+            ),
+          ],
+        ),
+      );
+      if (logOut == true) await UserService.logout();
+    } else {
+      await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(builder: (_) => const AuthScreen()),
+      );
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _openSecurity() {
+    final passwordSet = _passwordSet;
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.lock_outline),
+              title: Text(passwordSet ? 'Change password' : 'Set up password'),
+              onTap: () {
+                Navigator.pop(sheet);
+                if (passwordSet) {
+                  _showChangePasswordDialog();
+                } else {
+                  _showSetPasswordDialog();
+                }
+              },
+            ),
+            if (passwordSet)
+              ListTile(
+                leading: const Icon(Icons.lock_open),
+                title: const Text('Remove password'),
+                onTap: () {
+                  Navigator.pop(sheet);
+                  _removePassword();
                 },
               ),
-              const Divider(height: 1),
-              _tile(
-                cs: cs,
-                icon: Icons.delete_outline,
-                title: 'Clear transfer history',
-                subtitle: 'Move history files to Recently Deleted',
-                onTap: _clearHistory,
-                iconColor: cs.error,
+            if (passwordSet && _biometricAvailable)
+              StatefulBuilder(
+                builder: (context, updateSheet) => SwitchListTile(
+                  secondary: const Icon(Icons.fingerprint),
+                  title: Text(_biometricLabel),
+                  value: _biometricEnabled,
+                  onChanged: (enabled) async {
+                    await _toggleBiometric(enabled);
+                    if (context.mounted) updateSheet(() {});
+                  },
+                ),
               ),
-            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openDataControls() {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (context) => StatefulBuilder(
+          builder: (context, updatePage) => Scaffold(
+            appBar: AppBar(
+              leading: fileBeamBackButton(context),
+              title: const Text('Data controls'),
+            ),
+            body: ListView(
+              padding: const EdgeInsets.all(20),
+              children: [
+                _settingsGroup([
+                  SwitchListTile(
+                    secondary: const Icon(Icons.save_alt_rounded),
+                    title: const Text('Export received files'),
+                    subtitle: const Text(
+                      'Offer a device export after each receive',
+                    ),
+                    value: _exportReceivedMedia,
+                    onChanged: (enabled) async {
+                      await MediaPreferences.setExportReceivedMedia(enabled);
+                      if (mounted) {
+                        setState(() => _exportReceivedMedia = enabled);
+                      }
+                      if (context.mounted) updatePage(() {});
+                    },
+                  ),
+                ]),
+                const SizedBox(height: 12),
+                _settingsGroup([
+                  _tile(
+                    cs: Theme.of(context).colorScheme,
+                    icon: Icons.restore_from_trash_outlined,
+                    title: 'Clear transfer history',
+                    subtitle: 'Moves files to Recently Deleted',
+                    onTap: _clearHistory,
+                  ),
+                ]),
+              ],
+            ),
           ),
         ),
-      ],
+      ),
     );
   }
 
@@ -877,8 +905,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         style: TextStyle(
           fontSize: 13,
           fontWeight: FontWeight.w600,
-          color: cs.primary,
-          letterSpacing: 0.5,
+          color: cs.onSurfaceVariant,
         ),
       ),
     );
@@ -897,11 +924,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       title: Text(title, style: const TextStyle(fontSize: 14)),
       subtitle: Text(
         subtitle,
-        style: TextStyle(
-          fontSize: 12,
-          color: cs.onSurface.withValues(alpha: 0.6),
-        ),
+        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
       ),
+      trailing: const Icon(Icons.chevron_right_rounded, size: 18),
       onTap: onTap,
     );
   }

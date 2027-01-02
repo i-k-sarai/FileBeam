@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../services/user_service.dart';
 import '../widgets/apple_back_button.dart';
+import '../widgets/filebeam_design.dart';
 
 /// Maps Firebase Auth error codes and common exceptions to user-friendly text.
 String _friendlyAuthError(Object error) {
@@ -240,152 +241,212 @@ class _AuthScreenState extends State<AuthScreen>
 
   Future<void> _showProfileSetupDialog(String emailOrPhone) async {
     final isEmail = emailOrPhone.contains('@');
-    final usernameCtrl = TextEditingController();
-    final nameCtrl = TextEditingController();
-    String? dialogError;
-
-    final result = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Set Up Profile'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: usernameCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Username',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: nameCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Display Name',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              if (dialogError != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  dialogError!,
-                  style: TextStyle(
-                    color: Theme.of(ctx).colorScheme.error,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ],
-          ),
-          actions: [
-            FilledButton(
-              onPressed: () async {
-                if (usernameCtrl.text.trim().length < 3) {
-                  setDialogState(
-                    () =>
-                        dialogError = 'Username must be at least 3 characters',
-                  );
-                  return;
-                }
-                if (nameCtrl.text.trim().isEmpty) {
-                  setDialogState(
-                    () => dialogError = 'Display name is required',
-                  );
-                  return;
-                }
-                try {
-                  await UserService.setupProfile(
-                    username: usernameCtrl.text.trim(),
-                    displayName: nameCtrl.text.trim(),
-                    email: isEmail ? emailOrPhone : null,
-                    phone: isEmail ? null : emailOrPhone,
-                  );
-                  if (ctx.mounted) Navigator.pop(ctx, true);
-                } catch (e) {
-                  setDialogState(
-                    () => dialogError = e.toString().replaceAll(
-                      'Exception: ',
-                      '',
-                    ),
-                  );
-                }
-              },
-              child: const Text('Save'),
+    final username = TextEditingController();
+    final name = TextEditingController();
+    String? error;
+    var saving = false;
+    final route = MaterialPageRoute<bool>(
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => PopScope(
+          canPop: false,
+          child: Scaffold(
+            appBar: AppBar(
+              automaticallyImplyLeading: false,
+              title: const Text('Set up profile'),
             ),
-          ],
+            body: SafeArea(
+              child: FileBeamFlow(
+                content: [
+                  const FileBeamSummary(
+                    title: 'Help friends find you',
+                    detail: 'Choose the name people see and a unique username.',
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: name,
+                    textInputAction: TextInputAction.next,
+                    decoration: const InputDecoration(
+                      labelText: 'Display name',
+                      prefixIcon: Icon(Icons.person_outline),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: username,
+                    decoration: const InputDecoration(
+                      labelText: 'Username',
+                      prefixText: '@',
+                    ),
+                  ),
+                  if (error != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Text(
+                        error!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                    ),
+                ],
+                actions: [
+                  FilledButton(
+                    onPressed: saving
+                        ? null
+                        : () async {
+                            final handle = username.text.trim();
+                            final displayName = name.text.trim();
+                            if (handle.length < 3 || displayName.isEmpty) {
+                              update(
+                                () => error = displayName.isEmpty
+                                    ? 'Display name is required.'
+                                    : 'Username must be at least 3 characters.',
+                              );
+                              return;
+                            }
+                            update(() {
+                              saving = true;
+                              error = null;
+                            });
+                            try {
+                              await UserService.setupProfile(
+                                username: handle,
+                                displayName: displayName,
+                                email: isEmail ? emailOrPhone : null,
+                                phone: isEmail ? null : emailOrPhone,
+                              );
+                              if (context.mounted) Navigator.pop(context, true);
+                            } catch (e) {
+                              if (context.mounted) {
+                                update(() {
+                                  saving = false;
+                                  error = e.toString().replaceFirst(
+                                    'Exception: ',
+                                    '',
+                                  );
+                                });
+                              }
+                            }
+                          },
+                    child: Text(saving ? 'Saving…' : 'Save profile'),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
-
-    if (result == true && mounted) {
-      Navigator.pop(context, true);
-    }
+    final result = await Navigator.push(context, route);
+    await route.completed;
+    name.dispose();
+    username.dispose();
+    if (result == true && mounted) Navigator.pop(context, true);
   }
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-
     return Scaffold(
       appBar: AppBar(
         leading: fileBeamBackButton(context),
         title: const Text('Account'),
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(22, 12, 22, 28),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 440),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Your people,\none tap away.',
-                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -0.8,
+        child: AnimatedBuilder(
+          animation: _tabController,
+          builder: (context, _) {
+            final email = _tabController.index == 0;
+            return FileBeamFlow(
+              content: [
+                FileBeamSummary(
+                  title: _isLogin || !email
+                      ? 'Log in to FileBeam'
+                      : 'Create an account',
+                  detail: 'Sign in to send files directly to friends.',
+                ),
+                const SizedBox(height: 14),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 8,
+                    children: [
+                      for (final (i, name) in const [
+                        (0, 'Email'),
+                        (1, 'Phone'),
+                      ])
+                        ChoiceChip(
+                          showCheckmark: false,
+                          label: Text(name),
+                          selected: _tabController.index == i,
+                          selectedColor: Theme.of(context)
+                              .colorScheme
+                              .primaryContainer,
+                          labelStyle: _tabController.index == i
+                              ? TextStyle(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onPrimaryContainer,
+                                )
+                              : null,
+                          onSelected: (_) => setState(() {
+                            _error = null;
+                            _tabController.index = i;
+                          }),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                if (email) _buildEmailTab() else _buildPhoneTab(),
+              ],
+              actions: [
+                FilledButton(
+                  onPressed: _loading
+                      ? null
+                      : email
+                      ? _handleEmailSubmit
+                      : _codeSent
+                      ? _handleVerifyCode
+                      : _handleSendCode,
+                  child: _loading
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Text(
+                          email
+                              ? (_isLogin ? 'Log in' : 'Create account')
+                              : (_codeSent ? 'Verify code' : 'Send code'),
+                        ),
+                ),
+                if (email)
+                  TextButton(
+                    onPressed: _loading
+                        ? null
+                        : () => setState(() {
+                            _isLogin = !_isLogin;
+                            _error = null;
+                          }),
+                    child: Text(
+                      _isLogin ? 'Create an account' : 'Log in instead',
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Sign in to find friends and send files privately.',
-                    style: TextStyle(
-                      color: cs.onSurface.withValues(alpha: 0.6),
-                    ),
+                if (!email && _codeSent)
+                  TextButton(
+                    onPressed: _loading
+                        ? null
+                        : () => setState(() {
+                            _codeSent = false;
+                            _verificationId = null;
+                            _smsCodeCtrl.clear();
+                            _error = null;
+                          }),
+                    child: const Text('Change number'),
                   ),
-                  const SizedBox(height: 22),
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(18),
-                      child: Column(
-                        children: [
-                          TabBar(
-                            controller: _tabController,
-                            tabs: const [
-                              Tab(text: 'Email'),
-                              Tab(text: 'Phone'),
-                            ],
-                            onTap: (_) => setState(() => _error = null),
-                          ),
-                          const SizedBox(height: 22),
-                          AnimatedBuilder(
-                            animation: _tabController,
-                            builder: (context, _) => _tabController.index == 0
-                                ? _buildEmailTab()
-                                : _buildPhoneTab(),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -439,32 +500,6 @@ class _AuthScreenState extends State<AuthScreen>
           const SizedBox(height: 8),
           Text(_error!, style: TextStyle(color: cs.error, fontSize: 12)),
         ],
-        const SizedBox(height: 16),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton(
-            onPressed: _loading ? null : _handleEmailSubmit,
-            child: _loading
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : Text(_isLogin ? 'Log In' : 'Create Account'),
-          ),
-        ),
-        const SizedBox(height: 12),
-        TextButton(
-          onPressed: () => setState(() {
-            _isLogin = !_isLogin;
-            _error = null;
-          }),
-          child: Text(
-            _isLogin
-                ? "Don't have an account? Sign up"
-                : 'Already have an account? Log in',
-          ),
-        ),
       ],
     );
   }
@@ -499,32 +534,6 @@ class _AuthScreenState extends State<AuthScreen>
           const SizedBox(height: 8),
           Text(_error!, style: TextStyle(color: cs.error, fontSize: 12)),
         ],
-        const SizedBox(height: 16),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton(
-            onPressed: _loading
-                ? null
-                : (_codeSent ? _handleVerifyCode : _handleSendCode),
-            child: _loading
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : Text(_codeSent ? 'Verify Code' : 'Send Code'),
-          ),
-        ),
-        if (_codeSent)
-          TextButton(
-            onPressed: () => setState(() {
-              _codeSent = false;
-              _verificationId = null;
-              _smsCodeCtrl.clear();
-              _error = null;
-            }),
-            child: const Text('Change number'),
-          ),
       ],
     );
   }

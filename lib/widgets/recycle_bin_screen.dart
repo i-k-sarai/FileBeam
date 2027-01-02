@@ -6,6 +6,7 @@ import '../services/app_feedback.dart';
 import '../services/recycle_bin_service.dart';
 import '../widgets/apple_back_button.dart';
 import 'file_thumbnail.dart';
+import 'filebeam_design.dart';
 
 class RecycledFile {
   final String id;
@@ -42,6 +43,8 @@ class RecycleBinScreen extends StatefulWidget {
 class _RecycleBinScreenState extends State<RecycleBinScreen> {
   List<RecycledFile>? _files;
   bool _busy = false;
+  bool _selecting = false;
+  final _selected = <String>{};
   Timer? _timer;
 
   @override
@@ -62,7 +65,12 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
   Future<void> _reload() async {
     try {
       final files = await widget.load();
-      if (mounted) setState(() => _files = files);
+      if (mounted) {
+        setState(() {
+          _files = files;
+          _selected.retainAll(files.map((file) => file.id).toSet());
+        });
+      }
     } catch (error) {
       if (mounted) {
         setState(() => _files = []);
@@ -121,30 +129,64 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
     }
   }
 
+  Future<void> _restoreSelected() async {
+    if (_busy || _selected.isEmpty) return;
+    final ids = _selected.toList();
+    setState(() => _busy = true);
+    var failures = 0;
+    try {
+      for (final id in ids) {
+        try {
+          await widget.restore(id);
+        } catch (_) {
+          failures++;
+        }
+      }
+      await _reload();
+      if (!mounted) return;
+      if (failures == 0) {
+        setState(() => _selecting = false);
+      } else {
+        AppFeedback.show(
+          context,
+          message: 'Some files could not be restored.',
+          type: FeedbackType.error,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        leading: fileBeamBackButton(context),
-        title: const Text('Recently Deleted'),
+        leading: _selecting
+            ? IconButton(
+                tooltip: 'Exit selection',
+                onPressed: _busy
+                    ? null
+                    : () => setState(() {
+                        _selecting = false;
+                        _selected.clear();
+                      }),
+                icon: const Icon(Icons.arrow_back_rounded),
+              )
+            : fileBeamBackButton(context),
+        title: Text(
+          _selecting ? '${_selected.length} selected' : 'Recently Deleted',
+        ),
       ),
       body: _files == null
           ? const Center(child: CircularProgressIndicator())
           : ListView(
               padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
               children: [
-                Text(
-                  'Recycle bin',
-                  style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.8,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  'Files are permanently deleted after 30 days.',
-                  style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+                const FileBeamSummary(
+                  title: 'Recover deleted files',
+                  detail: 'Files expire 30 days after deletion.',
                 ),
                 const SizedBox(height: 18),
                 if (_files!.isEmpty)
@@ -191,21 +233,64 @@ class _RecycleBinScreenState extends State<RecycleBinScreen> {
                           color: cs.onSurface.withValues(alpha: 0.56),
                         ),
                       ),
-                      trailing: PopupMenuButton<bool>(
-                        enabled: !_busy,
-                        onSelected: (restore) => _act(file, restore: restore),
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(value: true, child: Text('Recover')),
-                          PopupMenuItem(
-                            value: false,
-                            child: Text('Delete permanently'),
-                          ),
-                        ],
-                      ),
+                      selected: _selected.contains(file.id),
+                      onTap: _selecting && !_busy
+                          ? () => setState(() {
+                              if (!_selected.remove(file.id)) {
+                                _selected.add(file.id);
+                              }
+                            })
+                          : null,
+                      trailing: _selecting
+                          ? Checkbox(
+                              value: _selected.contains(file.id),
+                              onChanged: _busy
+                                  ? null
+                                  : (selected) => setState(() {
+                                      if (selected == true) {
+                                        _selected.add(file.id);
+                                      } else {
+                                        _selected.remove(file.id);
+                                      }
+                                    }),
+                            )
+                          : PopupMenuButton<bool>(
+                              enabled: !_busy,
+                              onSelected: (restore) =>
+                                  _act(file, restore: restore),
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(
+                                  value: true,
+                                  child: Text('Recover'),
+                                ),
+                                PopupMenuItem(
+                                  value: false,
+                                  child: Text('Delete permanently'),
+                                ),
+                              ],
+                            ),
                     ),
                   ),
               ],
             ),
+      bottomNavigationBar: _files?.isNotEmpty == true
+          ? SafeArea(
+              minimum: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+              child: _selecting
+                  ? FilledButton(
+                      onPressed: _busy || _selected.isEmpty
+                          ? null
+                          : _restoreSelected,
+                      child: const Text('Restore selected'),
+                    )
+                  : OutlinedButton(
+                      onPressed: _busy
+                          ? null
+                          : () => setState(() => _selecting = true),
+                      child: const Text('Select files'),
+                    ),
+            )
+          : null,
     );
   }
 }
@@ -220,12 +305,24 @@ class RecycleBinTile extends StatelessWidget {
     return Card(
       margin: const EdgeInsets.only(bottom: 14),
       child: ListTile(
-        leading: Icon(Icons.delete_outline_rounded, color: cs.primary),
+        leading: Container(
+          width: 36,
+          height: 36,
+          decoration: BoxDecoration(
+            color: cs.primaryContainer,
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Icon(
+            Icons.restore_from_trash_outlined,
+            size: 20,
+            color: cs.onPrimaryContainer,
+          ),
+        ),
         title: const Text(
           'Recently Deleted',
           style: TextStyle(fontWeight: FontWeight.w600),
         ),
-        subtitle: const Text('Recover files or delete them permanently'),
+        subtitle: const Text('Restore files within 30 days'),
         trailing: const Icon(Icons.chevron_right_rounded),
         onTap: onTap,
       ),

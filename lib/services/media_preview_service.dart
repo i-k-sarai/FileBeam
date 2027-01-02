@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
-import 'package:path_provider/path_provider.dart';
 
 import 'vault_crypto.dart';
 
@@ -78,39 +77,24 @@ class MediaPreviewService {
           return;
         }
         final ext = name.split('.').last.toLowerCase();
-        if (!images.contains(ext) && !videos.contains(ext)) return;
+        if (!images.contains(ext)) return;
         final file = File(path);
         // Older entries have no preview. Avoid loading very large files for a thumbnail.
         if (await file.length() > 32 * 1024 * 1024) return;
         final bytes = await VaultCrypto.decrypt(await file.readAsBytes());
-        if (images.contains(ext)) {
-          final codec = await ui.instantiateImageCodec(bytes, targetWidth: 112);
-          try {
-            final frame = await codec.getNextFrame();
-            try {
-              final data = await frame.image.toByteData(
-                format: ui.ImageByteFormat.png,
-              );
-              result = data?.buffer.asUint8List();
-            } finally {
-              frame.image.dispose();
-            }
-          } finally {
-            codec.dispose();
-          }
-          return;
-        }
-        final temporary = await getTemporaryDirectory();
-        final directory = Directory('${temporary.path}/.vault_tmp');
-        await directory.create(recursive: true);
-        final source = File(
-          '${directory.path}/preview-${DateTime.now().microsecondsSinceEpoch}.$ext',
-        );
+        final codec = await ui.instantiateImageCodec(bytes, targetWidth: 112);
         try {
-          await source.writeAsBytes(bytes);
-          result = await thumbnail(source.path, name);
+          final frame = await codec.getNextFrame();
+          try {
+            final data = await frame.image.toByteData(
+              format: ui.ImageByteFormat.png,
+            );
+            result = data?.buffer.asUint8List();
+          } finally {
+            frame.image.dispose();
+          }
         } finally {
-          if (await source.exists()) await source.delete();
+          codec.dispose();
         }
       } catch (_) {
         result = null;

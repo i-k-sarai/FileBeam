@@ -2,6 +2,9 @@
 *.class
 *.log
 *.pyc
+.venv/
+/check_storage.py
+/delete_files.py
 *.swp
 .DS_Store
 .atom/

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../services/auth_service.dart';
+import '../widgets/filebeam_design.dart';
 
 class LockScreen extends StatefulWidget {
   final VoidCallback onUnlocked;
@@ -72,78 +73,57 @@ class _LockScreenState extends State<LockScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-
-    return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(32),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 360),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.lock_outline, size: 56, color: cs.primary),
-                  const SizedBox(height: 20),
-                  Text('FileBeam',
-                      style: Theme.of(context).textTheme.headlineSmall),
-                  const SizedBox(height: 8),
-                  Text('Enter password to unlock',
-                      style: TextStyle(
-                          fontSize: 14,
-                          color: cs.onSurface.withValues(alpha: 0.6))),
-                  const SizedBox(height: 32),
-                  TextField(
-                    controller: _controller,
-                    obscureText: _obscure,
-                    autofocus: true,
-                    onSubmitted: (_) => _submit(),
-                    decoration: InputDecoration(
-                      labelText: 'Password',
-                      border: const OutlineInputBorder(),
-                      prefixIcon: const Icon(Icons.lock, size: 20),
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                            _obscure
-                                ? Icons.visibility_off
-                                : Icons.visibility,
-                            size: 20),
-                        onPressed: () =>
-                            setState(() => _obscure = !_obscure),
-                      ),
-                      errorText: _error,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      onPressed: _loading ? null : _submit,
-                      child: _loading
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 2))
-                          : const Text('Unlock'),
-                    ),
-                  ),
-                  if (_biometricAvailable) ...[
-                    const SizedBox(height: 20),
-                    TextButton.icon(
-                      onPressed: _tryBiometric,
-                      icon: const Icon(Icons.fingerprint, size: 28),
-                      label: const Text('Use biometrics'),
-                    ),
-                  ],
-                ],
-              ),
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      automaticallyImplyLeading: false,
+      title: const Text('FileBeam locked'),
+    ),
+    body: SafeArea(
+      child: FileBeamFlow(
+        content: [
+          const FileBeamSummary(
+            title: 'Unlock FileBeam',
+            detail: 'Enter your app password to continue.',
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Icon(Icons.lock_outline),
             ),
           ),
-        ),
+          const SizedBox(height: 20),
+          TextField(
+            controller: _controller,
+            obscureText: _obscure,
+            onSubmitted: (_) => _submit(),
+            decoration: InputDecoration(
+              labelText: 'Password',
+              prefixIcon: const Icon(Icons.lock_outline),
+              suffixIcon: IconButton(
+                tooltip: _obscure ? 'Show password' : 'Hide password',
+                icon: Icon(_obscure ? Icons.visibility_off : Icons.visibility),
+                onPressed: () => setState(() => _obscure = !_obscure),
+              ),
+              errorText: _error,
+            ),
+          ),
+        ],
+        actions: [
+          FilledButton(
+            onPressed: _loading ? null : _submit,
+            child: _loading
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Text('Unlock'),
+          ),
+          if (_biometricAvailable)
+            OutlinedButton(
+              onPressed: _loading ? null : _tryBiometric,
+              child: const Text('Use biometrics'),
+            ),
+        ],
       ),
-    );
-  }
+    ),
+  );
 }

@@ -16,6 +16,8 @@ import 'services/feature_flags.dart';
 import 'services/local_notification_service.dart';
 import 'services/user_service.dart';
 import 'services/vault_database.dart';
+import 'services/vault_service.dart';
+import 'widgets/filebeam_design.dart';
 
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
@@ -26,16 +28,17 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await FirebaseService.initialize();
   await FeatureFlags.initialize();
-  await VaultDatabase.initialize();
-  // Expiration is processed when the app starts and when a bin is opened.
-  for (final purge in [
+  // Storage housekeeping must not block the app if a directory is unavailable.
+  for (final prepare in [
+    VaultService.cleanupAllTempFiles,
+    VaultDatabase.initialize,
     RecycleBinMaintenance.purgeHistory,
     RecycleBinMaintenance.purgeVault,
   ]) {
     try {
-      await purge();
+      await prepare();
     } catch (_) {
-      // Retry on the next bin access if storage is temporarily unavailable.
+      // These operations can be retried when storage becomes available.
     }
   }
 
@@ -192,8 +195,6 @@ class _FileBeamAppState extends State<FileBeamApp> {
     setState(() => _locked = false);
   }
 
-  static const _seedColor = Color(0xFFAAA0FF);
-
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -201,33 +202,14 @@ class _FileBeamAppState extends State<FileBeamApp> {
       title: 'FileBeam',
       debugShowCheckedModeBanner: false,
       themeMode: _themeMode,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: _seedColor,
-        brightness: Brightness.light,
-        scaffoldBackgroundColor: const Color(0xFFF6F5FA),
-        cardTheme: CardThemeData(
-          color: const Color(0xFFFFFFFF),
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
-            side: const BorderSide(color: Color(0xFFE9E7F0)),
-          ),
+      theme: fileBeamDesign(
+        ThemeData(
+          colorSchemeSeed: fileBeamIndigo,
+          scaffoldBackgroundColor: const Color(0xFFF6F5FA),
         ),
       ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: _seedColor,
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF111116),
-        cardTheme: CardThemeData(
-          color: const Color(0xFF222127),
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
-            side: const BorderSide(color: Color(0xFF302F38)),
-          ),
-        ),
+      darkTheme: fileBeamDesign(
+        ThemeData(colorSchemeSeed: fileBeamIndigo, brightness: Brightness.dark),
       ),
       home: _locked
           ? LockScreen(onUnlocked: _unlock)

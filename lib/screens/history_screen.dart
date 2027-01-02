@@ -12,7 +12,9 @@ import '../services/recycle_bin_maintenance.dart';
 import '../services/vault_service.dart';
 import '../transfer.dart';
 import '../widgets/media_viewer.dart';
+import '../widgets/image_gallery_screen.dart';
 import '../widgets/file_thumbnail.dart';
+import '../widgets/filebeam_design.dart';
 import '../widgets/recycle_bin_screen.dart';
 
 class HistoryScreen extends StatefulWidget {
@@ -26,8 +28,18 @@ class HistoryScreenState extends State<HistoryScreen> {
   List<TransferRecord> _records = [];
   final Set<String> _selectedIds = <String>{};
   bool _loading = true;
+  bool _busy = false;
+  bool _selectionMode = false;
+  String? _direction;
+  List<TransferRecord> get _visibleRecords => _records
+      .where((r) => _direction == null || r.direction == _direction)
+      .toList();
 
-  bool get _selectionMode => _selectedIds.isNotEmpty;
+  void startSelection() {
+    if (!_loading && !_busy && _visibleRecords.isNotEmpty) {
+      setState(() => _selectionMode = true);
+    }
+  }
 
   @override
   void initState() {
@@ -50,7 +62,10 @@ class HistoryScreenState extends State<HistoryScreen> {
   }
 
   void _startSelection(String id) {
-    setState(() => _selectedIds.add(id));
+    setState(() {
+      _selectionMode = true;
+      _selectedIds.add(id);
+    });
   }
 
   void _toggleSelection(String id) {
@@ -60,18 +75,21 @@ class HistoryScreenState extends State<HistoryScreen> {
   }
 
   void _selectAll() {
+    if (_busy) return;
+    final visible = _visibleRecords;
     setState(() {
-      if (_selectedIds.length == _records.length) {
+      if (_selectedIds.length == visible.length) {
         _selectedIds.clear();
       } else {
-        _selectedIds
-          ..clear()
-          ..addAll(_records.map((record) => record.id));
+        _selectedIds.addAll(visible.map((record) => record.id));
       }
     });
   }
 
-  void _cancelSelection() => setState(_selectedIds.clear);
+  void _cancelSelection() => setState(() {
+    _selectedIds.clear();
+    _selectionMode = false;
+  });
 
   Future<void> _openFile(TransferRecord record) async {
     if (record.filePath == null) return;
@@ -85,6 +103,17 @@ class HistoryScreenState extends State<HistoryScreen> {
           type: FeedbackType.error,
         );
       }
+      return;
+    }
+
+    if (MediaViewerScreen.isImage(record.fileName)) {
+      await ImageGalleryScreen.openFiles(
+        context,
+        selectedId: record.id,
+        files: _visibleRecords.map(
+          (entry) => (id: entry.id, name: entry.fileName, path: entry.filePath),
+        ),
+      );
       return;
     }
 
@@ -302,175 +331,203 @@ class HistoryScreenState extends State<HistoryScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-
-    if (_loading) {
-      return const Center(child: CircularProgressIndicator());
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    final records = _visibleRecords;
+    final theme = Theme.of(context);
+    const filters = [(null, 'All'), ('received', 'Received'), ('sent', 'Sent')];
+    final groups = <String, List<TransferRecord>>{};
+    for (final record in records) {
+      final date = _formatDate(record.timestamp);
+      (groups[date == _formatDate(DateTime.now()) ? 'Today' : date] ??= []).add(
+        record,
+      );
     }
-
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
-      itemCount: _records.length + 2 + (_records.isEmpty ? 1 : 0),
-      itemBuilder: (context, index) {
-        if (index == 0) {
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 18),
-            child: _selectionMode
-                ? Row(
-                    children: [
-                      IconButton(
-                        tooltip: 'Cancel selection',
-                        onPressed: _cancelSelection,
-                        icon: const Icon(Icons.close_rounded),
-                      ),
-                      Expanded(
-                        child: Text(
-                          '${_selectedIds.length} selected',
-                          style: Theme.of(context).textTheme.titleLarge
-                              ?.copyWith(fontWeight: FontWeight.w700),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Select all',
-                        onPressed: _selectAll,
-                        icon: const Icon(Icons.select_all_rounded),
-                      ),
-                      if (FeatureFlags.isVaultEnabled)
-                        IconButton(
-                          tooltip: 'Move to vault',
-                          onPressed: _moveSelectedToVault,
-                          icon: Icon(Icons.shield_rounded, color: cs.primary),
-                        ),
-                      IconButton(
-                        tooltip: 'Move to Recently Deleted',
-                        onPressed: _deleteSelected,
-                        icon: Icon(Icons.delete_outline, color: cs.error),
-                      ),
-                    ],
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Your transfers',
-                        style: Theme.of(context).textTheme.headlineMedium
-                            ?.copyWith(
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: -0.8,
-                            ),
-                      ),
-                      const SizedBox(height: 5),
-                      Text(
-                        'Sent and received files, all in one place.',
-                        style: TextStyle(
-                          color: cs.onSurface.withValues(alpha: 0.6),
-                        ),
-                      ),
-                    ],
-                  ),
-          );
-        }
-
-        if (index == 1) return RecycleBinTile(onTap: _openBin);
-        if (_records.isEmpty) {
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 48),
-            child: Column(
-              children: [
-                Icon(
-                  Icons.history,
-                  size: 56,
-                  color: cs.onSurface.withValues(alpha: 0.2),
-                ),
-                const SizedBox(height: 16),
-                const Text('No transfer history'),
-                const SizedBox(height: 6),
-                Text(
-                  'Files you send or receive will appear here',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: cs.onSurface.withValues(alpha: 0.5),
-                  ),
-                ),
-              ],
-            ),
-          );
-        }
-        final record = _records[index - 2];
-        final isSent = record.direction == 'sent';
-        final hasFile = record.fileExists;
-
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: Card(
-            margin: EdgeInsets.zero,
-            clipBehavior: Clip.antiAlias,
-            child: ListTile(
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 15,
-                vertical: 7,
-              ),
-              leading: _selectionMode
-                  ? Checkbox(
-                      value: _selectedIds.contains(record.id),
-                      onChanged: (_) => _toggleSelection(record.id),
-                    )
-                  : FileThumbnail(
-                      fileName: record.fileName,
-                      path: hasFile ? record.filePath : null,
-                      fallback: _fileIcon(record.fileName),
-                      color: isSent ? cs.tertiary : cs.primary,
-                    ),
-              title: Text(
-                record.fileName,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                ),
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Row(
+    return Column(
+      children: [
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+            children: [
+              if (_selectionMode) ...[
+                Row(
                   children: [
-                    Icon(
-                      isSent ? Icons.arrow_upward : Icons.arrow_downward,
-                      size: 12,
-                      color: isSent ? cs.tertiary : cs.primary,
+                    IconButton(
+                      tooltip: 'Exit selection',
+                      onPressed: _cancelSelection,
+                      icon: const Icon(Icons.arrow_back_rounded),
                     ),
-                    const SizedBox(width: 4),
                     Expanded(
                       child: Text(
-                        '${isSent ? "Sent" : "Received"} · ${formatBytes(record.fileSize)} · ${_formatDate(record.timestamp)}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: cs.onSurface.withValues(alpha: 0.56),
-                        ),
-                        overflow: TextOverflow.ellipsis,
+                        '${_selectedIds.length} selected',
+                        style: theme.textTheme.titleLarge,
                       ),
+                    ),
+                    IconButton(
+                      tooltip: 'Select all visible transfers',
+                      onPressed: _selectAll,
+                      icon: const Icon(Icons.select_all_rounded),
                     ),
                   ],
                 ),
-              ),
-              trailing: Icon(
-                hasFile ? Icons.open_in_new_rounded : Icons.info_outline,
-                size: 19,
-                color: hasFile
-                    ? cs.primary
-                    : cs.onSurface.withValues(alpha: 0.3),
-              ),
-              onTap: _selectionMode
-                  ? () => _toggleSelection(record.id)
-                  : hasFile
-                  ? () => _openFile(record)
-                  : () => _showFileUnavailable(record),
-              onLongPress: () => _selectionMode
-                  ? _toggleSelection(record.id)
-                  : _startSelection(record.id),
+                FileBeamSummary(
+                  title:
+                      '${formatBytes(records.where((r) => _selectedIds.contains(r.id)).fold<int>(0, (size, r) => size + r.fileSize))} selected',
+                ),
+              ] else
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ToggleButtons(
+                      constraints: const BoxConstraints(minHeight: 36),
+                      borderRadius: BorderRadius.circular(18),
+                      borderColor: theme.colorScheme.outline,
+                      selectedBorderColor: theme.colorScheme.outline,
+                      fillColor: theme.colorScheme.primary,
+                      color: theme.colorScheme.primary,
+                      selectedColor: theme.colorScheme.onPrimary,
+                      textStyle: theme.textTheme.labelLarge,
+                      isSelected: [
+                        for (final (direction, _) in filters)
+                          _direction == direction,
+                      ],
+                      onPressed: (index) =>
+                          setState(() => _direction = filters[index].$1),
+                      children: [
+                        for (final (_, label) in filters)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            child: Text(label),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (groups.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 40),
+                  child: Center(child: Text('No transfers to show')),
+                ),
+              for (final group in groups.entries) ...[
+                Padding(
+                  padding: const EdgeInsets.only(top: 16, bottom: 8),
+                  child: Text(group.key, style: theme.textTheme.labelLarge),
+                ),
+                Card(
+                  margin: EdgeInsets.zero,
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    children: [
+                      for (final (i, record) in group.value.indexed) ...[
+                        if (i > 0) const Divider(height: 1),
+                        _historyTile(record),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+              if (!_selectionMode) ...[
+                const SizedBox(height: 18),
+                Text('Manage', style: theme.textTheme.labelLarge),
+                const SizedBox(height: 8),
+                RecycleBinTile(onTap: _openBin),
+              ],
+            ],
+          ),
+        ),
+        if (_selectionMode)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 8,
+              children: [
+                if (FeatureFlags.isVaultEnabled)
+                  FilledButton(
+                    onPressed: _selectedIds.isEmpty || _busy
+                        ? null
+                        : () => _runBulkAction(_moveSelectedToVault),
+                    child: const Text('Move to Vault'),
+                  ),
+                OutlinedButton(
+                  onPressed: _selectedIds.isEmpty || _busy
+                      ? null
+                      : () => _runBulkAction(_deleteSelected),
+                  child: const Text('Move to Recently Deleted'),
+                ),
+              ],
             ),
           ),
+      ],
+    );
+  }
+
+  Future<void> _runBulkAction(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+      if (mounted) _cancelSelection();
+    } catch (_) {
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: 'Could not finish updating the selected files.',
+          type: FeedbackType.error,
         );
-      },
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _historyTile(TransferRecord record) {
+    final cs = Theme.of(context).colorScheme;
+    final sent = record.direction == 'sent';
+    final received = record.direction == 'received';
+    final hasFile = record.fileExists;
+    return ListTile(
+      selected: _selectedIds.contains(record.id),
+      leading: FileThumbnail(
+        fileName: record.fileName,
+        path: hasFile ? record.filePath : null,
+        fallback: _fileIcon(record.fileName),
+        color: cs.primary,
+      ),
+      title: Text(
+        record.fileName,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      subtitle: Text(formatBytes(record.fileSize)),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (sent || received)
+            Tooltip(
+              message: sent ? 'Sent' : 'Received',
+              child: FileBeamTransferIcon(
+                glyph: sent
+                    ? FileBeamTransferGlyph.sent
+                    : FileBeamTransferGlyph.received,
+                color: sent ? cs.primary : cs.tertiary,
+              ),
+            ),
+          if (_selectionMode)
+            Checkbox(
+              value: _selectedIds.contains(record.id),
+              onChanged: _busy ? null : (_) => _toggleSelection(record.id),
+            ),
+        ],
+      ),
+      onTap: _busy
+          ? null
+          : _selectionMode
+          ? () => _toggleSelection(record.id)
+          : hasFile
+          ? () => _openFile(record)
+          : () => _showFileUnavailable(record),
+      onLongPress: _busy ? null : () => _startSelection(record.id),
     );
   }
 }
