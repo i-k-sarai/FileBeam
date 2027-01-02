@@ -27,18 +27,33 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       name: ${{ steps.release.outputs.name }}
       build: ${{ steps.release.outputs.build }}
+      published: ${{ steps.release.outputs.published }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: release
         env:
           BUILD: ${{ github.event.workflow_run.run_number }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          refs=$(git ls-remote --tags origin "refs/tags/v*-build.$BUILD" | cut -f2)
+          refs=$(git ls-remote --tags --refs origin "refs/tags/v*-build.$BUILD" | cut -f2)
+          if [ -z "$refs" ]; then
+            echo "No release was published for Android build $BUILD. Skipping iOS."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$(printf '%s\n' "$refs" | grep -c .)" -ne 1 ]; then
             echo "::error::Could not identify the Android release tag for build $BUILD."
             exit 1
           fi
           tag=${refs#refs/tags/}
+          if ! gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
+            echo "::error::Android release $tag is missing or still a draft."
+            exit 1
+          fi
+          echo "published=true" >> "$GITHUB_OUTPUT"
           name=${tag#v}
           name=${name%-build.*}
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -48,23 +63,26 @@ jobs:
   ios:
     name: Build iOS
     needs: resolve
+    if: needs.resolve.outputs.published == 'true'
     # Set IOS_RUNNER_LABELS to a JSON array to use your Mac.
     runs-on: ${{ fromJSON(vars.IOS_RUNNER_LABELS || '["macos-latest"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve.outputs.tag }}
+          persist-credentials: false
 
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
 
-      - name: Decode Firebase config files
-        run: |
-          echo "${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}" | base64 -D > ios/Runner/GoogleService-Info.plist
-          echo "${{ secrets.FIREBASE_OPTIONS_DART }}" | base64 -D > lib/firebase_options.dart
+      - name: Validate Firebase iOS config
+        env:
+          GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}
+          FIREBASE_OPTIONS_DART: ${{ secrets.FIREBASE_OPTIONS_DART }}
+        run: python3 .github/scripts/firebase_config.py ios
 
       - run: flutter pub get
       - run: dart run build_runner build
@@ -88,7 +106,7 @@ jobs:
             "${{ github.repository }}" "${{ needs.resolve.outputs.tag }}" \
             dist/FileBeam-AltStore.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ios
           path: dist/*
@@ -101,7 +119,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ios
           path: dist

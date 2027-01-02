@@ -5,6 +5,13 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val releaseSigning = listOf(
+    "ANDROID_KEYSTORE_PATH",
+    "ANDROID_KEYSTORE_PASSWORD",
+    "ANDROID_KEY_ALIAS",
+    "ANDROID_KEY_PASSWORD",
+).associateWith { providers.environmentVariable(it).orNull }
+
 android {
     namespace = "com.p2ptransfer.p2p_file_transfer"
     compileSdk = 37
@@ -32,11 +39,32 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("release") {
+            releaseSigning["ANDROID_KEYSTORE_PATH"]?.let { storeFile = file(it) }
+            storePassword = releaseSigning["ANDROID_KEYSTORE_PASSWORD"]
+            keyAlias = releaseSigning["ANDROID_KEY_ALIAS"]
+            keyPassword = releaseSigning["ANDROID_KEY_PASSWORD"]
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
+        }
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val createsRelease = allTasks.any {
+        it.project == project &&
+            it.name in setOf("validateSigningRelease", "packageRelease", "packageReleaseBundle")
+    }
+    if (createsRelease) {
+        val missing = releaseSigning.filterValues { it.isNullOrBlank() }.keys
+        check(missing.isEmpty()) { "Android release signing requires: ${missing.joinToString()}" }
+        check(file(releaseSigning.getValue("ANDROID_KEYSTORE_PATH")!!).isFile) {
+            "Android release keystore is unavailable"
         }
     }
 }

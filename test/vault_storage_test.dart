@@ -1,9 +1,11 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:p2p_file_transfer/services/vault_database.dart';
+import 'package:p2p_file_transfer/services/vault_crypto.dart';
 import 'package:p2p_file_transfer/services/vault_paths.dart';
 import 'package:p2p_file_transfer/services/vault_service.dart';
 
@@ -31,6 +33,16 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
     await root.delete(recursive: true);
+  });
+
+  test('an unavailable Vault key is never replaced while opening old files', () async {
+    FlutterSecureStorage.setMockInitialValues({});
+    await expectLater(VaultCrypto.decrypt(Uint8List(28)), throwsStateError);
+    await expectLater(
+      VaultCrypto.encrypt(Uint8List(16), createIfMissing: false),
+      throwsStateError,
+    );
+    expect(await const FlutterSecureStorage().readAll(), isEmpty);
   });
 
   test(
@@ -88,7 +100,20 @@ void main() {
       expect(await File(copy).exists(), isFalse);
 
       final secondCopy = (await VaultService.decryptToTemp(item))!;
+      final approvedShare = (await VaultService.decryptToTemp(
+        item,
+        forSharing: true,
+      ))!;
+      final history = await File('${picker.path}/unrelated-transfer.txt')
+          .writeAsString('keep');
+      await VaultService.cleanupPreviewsOnLock();
+      expect(await File(secondCopy).exists(), isFalse);
+      expect(await File(approvedShare).readAsString(), 'private text');
+      expect(await history.readAsString(), 'keep');
+
       await VaultService.cleanupAllTempFiles();
+      expect(await File(approvedShare).exists(), isFalse);
+      expect(await history.readAsString(), 'keep');
       expect(await File(secondCopy).exists(), isFalse);
       expect(await File(item.vaultPath).exists(), isTrue);
     },

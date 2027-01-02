@@ -30,7 +30,7 @@ class VaultScreen extends StatefulWidget {
 
 enum _VaultState { loading, unavailable, setup, locked, unlocked }
 
-class _VaultScreenState extends State<VaultScreen> {
+class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
   _VaultState _state = _VaultState.loading;
   List<VaultItem> _items = [];
   final Set<int> _selectedIds = <int>{};
@@ -38,21 +38,65 @@ class _VaultScreenState extends State<VaultScreen> {
   final _confirmController = TextEditingController();
   String? _error;
   bool _obscure = true;
+  final _vaultRoutes = <Route<void>>[];
+  int _session = 0;
+  bool _backgrounded = false;
 
   bool get _selectionMode => _selectedIds.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _checkState();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _passwordController.dispose();
     _confirmController.dispose();
     FileThumbnail.clearVaultCache();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _backgrounded = false;
+      return;
+    }
+    if (_backgrounded ||
+        (state != AppLifecycleState.hidden &&
+            state != AppLifecycleState.paused &&
+            state != AppLifecycleState.detached)) {
+      return;
+    }
+
+    _backgrounded = true;
+    _session++;
+    if (_state != _VaultState.unlocked) return;
+    setState(() {
+      _state = _VaultState.locked;
+      _items = [];
+      _selectedIds.clear();
+      _error = null;
+    });
+    FileThumbnail.clearVaultCache();
+    for (final route in _vaultRoutes.reversed.toList()) {
+      if (route.isActive) route.navigator?.removeRoute(route);
+    }
+    unawaited(VaultService.cleanupPreviewsOnLock().catchError((Object _) {}));
+  }
+
+  Future<void> _pushVaultRoute(Route<void> route) async {
+    if (_state != _VaultState.unlocked || _backgrounded) return;
+    _vaultRoutes.add(route);
+    try {
+      await Navigator.of(context).push<void>(route);
+    } finally {
+      _vaultRoutes.remove(route);
+    }
   }
 
   Future<void> _checkState() async {
@@ -69,6 +113,7 @@ class _VaultScreenState extends State<VaultScreen> {
   }
 
   Future<void> _handleSetup() async {
+    final session = _session;
     final password = _passwordController.text;
     if (password.length < 4) {
       setState(() => _error = 'Use at least 4 characters.');
@@ -79,26 +124,41 @@ class _VaultScreenState extends State<VaultScreen> {
       return;
     }
     await VaultService.setPassword(password);
+    if (!mounted) return;
+    if (session != _session || _backgrounded) {
+      _passwordController.clear();
+      _confirmController.clear();
+      await _checkState();
+      return;
+    }
     _passwordController.clear();
     _confirmController.clear();
-    await _loadItems();
+    await _loadItems(unlockSession: session);
   }
 
   Future<void> _handleUnlock() async {
+    final session = _session;
     final ok = await VaultService.verifyPassword(_passwordController.text);
+    if (!mounted || session != _session || _backgrounded) return;
     if (!ok) {
       setState(() => _error = 'Incorrect password.');
       return;
     }
     _passwordController.clear();
-    await _loadItems();
+    await _loadItems(unlockSession: session);
   }
 
-  Future<void> _loadItems() async {
+  Future<void> _loadItems({int? unlockSession}) async {
+    final session = unlockSession ?? _session;
     await _purgeExpired();
     final items = await VaultService.getItems();
     final deleted = await RecycleBinService.entries(RecycleBinScope.vault);
-    if (!mounted) return;
+    if (!mounted ||
+        _backgrounded ||
+        _session != session ||
+        (unlockSession == null && _state != _VaultState.unlocked)) {
+      return;
+    }
     setState(() {
       _items = items
           .where((item) => !deleted.containsKey(item.id.toString()))
@@ -148,9 +208,8 @@ class _VaultScreenState extends State<VaultScreen> {
       index = images.length - 1;
     }
 
-    await Navigator.push<void>(
-      context,
-      MaterialPageRoute(
+    await _pushVaultRoute(
+      MaterialPageRoute<void>(
         builder: (_) => ImageGalleryScreen(
           initialIndex: index,
           images: [
@@ -174,9 +233,8 @@ class _VaultScreenState extends State<VaultScreen> {
       path = await VaultService.decryptToTemp(item);
       if (path == null || !mounted) return;
       final playbackPath = path;
-      await Navigator.push<void>(
-        context,
-        MaterialPageRoute(
+      await _pushVaultRoute(
+        MaterialPageRoute<void>(
           builder: (_) => _VaultVideoPlayer(
             fileName: item.fileName,
             filePath: playbackPath,
@@ -329,8 +387,8 @@ class _VaultScreenState extends State<VaultScreen> {
   }
 
   Future<void> _openBin() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute(
+    await _pushVaultRoute(
+      MaterialPageRoute<void>(
         builder: (_) => RecycleBinScreen(
           load: _loadBin,
           restore: (id) => RecycleBinService.remove(RecycleBinScope.vault, id),
@@ -699,8 +757,7 @@ class _VaultScreenState extends State<VaultScreen> {
   );
 
   Future<void> _openVaultStorage() async {
-    await Navigator.push(
-      context,
+    await _pushVaultRoute(
       MaterialPageRoute<void>(
         builder: (_) => StorageScreen.vault(
           openVaultBin: _openBin,

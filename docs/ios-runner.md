@@ -1,8 +1,9 @@
 # Building iOS on your Mac
 
-The Android release workflow publishes first. A separate iOS workflow builds the
-unsigned IPA and adds it to the same release when it finishes. An unavailable Mac
-does not block subsequent Android releases.
+To publish, run the **Release** workflow on `main` with `publish_release` enabled.
+It publishes the signed Android APK first. A separate iOS workflow builds the
+unsigned IPA and adds it to that release. Android candidate runs skip the iOS
+build. An unavailable Mac does not block subsequent Android releases.
 
 To use your Mac:
 

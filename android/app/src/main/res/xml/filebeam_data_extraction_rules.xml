@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path=".vault" />
+        <exclude domain="root" path="app_flutter/.vault" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path=".vault" />
+        <exclude domain="root" path="app_flutter/.vault" />
+    </device-transfer>
+</data-extraction-rules>

@@ -10,18 +10,12 @@ class UserProfile {
   final String uid;
   final String username;
   final String displayName;
-  final String? email;
-  final String? phone;
-  final String? fcmToken;
   final DateTime createdAt;
 
   UserProfile({
     required this.uid,
     required this.username,
     required this.displayName,
-    this.email,
-    this.phone,
-    this.fcmToken,
     required this.createdAt,
   });
 
@@ -30,9 +24,6 @@ class UserProfile {
       uid: uid,
       username: data['username'] as String? ?? '',
       displayName: data['displayName'] as String? ?? '',
-      email: data['email'] as String?,
-      phone: data['phone'] as String?,
-      fcmToken: data['fcmToken'] as String?,
       createdAt: (data['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
     );
   }
@@ -112,42 +103,7 @@ class UserService {
 
   static const _pushApiUrl =
       'https://p2p-file-transfer-ipy4.vercel.app/api/send-notification';
-  // Set this to match the NOTIFICATION_API_SECRET env var on Vercel
-  static const _pushApiSecret = String.fromEnvironment(
-    'PUSH_API_SECRET',
-    defaultValue: '',
-  );
-
-  /// Send a push notification via the Vercel API route.
-  /// Falls back silently on failure — push is best-effort.
-  static Future<void> _sendPushNotification({
-    required String fcmToken,
-    required String title,
-    required String message,
-    Map<String, String>? data,
-  }) async {
-    try {
-      final headers = <String, String>{
-        'Content-Type': 'application/json',
-        if (_pushApiSecret.isNotEmpty)
-          'Authorization': 'Bearer $_pushApiSecret',
-      };
-      await http.post(
-        Uri.parse(_pushApiUrl),
-        headers: headers,
-        body: jsonEncode({
-          'fcmToken': fcmToken,
-          'title': title,
-          'message': message,
-          if (data != null) 'data': data,
-        }),
-      );
-    } catch (e) {
-      debugPrint('Push notification failed: $e');
-    }
-  }
-
-  static Future<void> _sendWebPush({
+  static Future<void> _dispatchNotification({
     required String recipientUid,
     required String notificationId,
   }) async {
@@ -162,17 +118,17 @@ class UserService {
               'Authorization': 'Bearer $token',
             },
             body: jsonEncode({
-              'channel': 'web',
+              'channel': 'all',
               'recipientUid': recipientUid,
               'notificationId': notificationId,
             }),
           )
           .timeout(const Duration(seconds: 5));
       if (response.statusCode >= 400) {
-        debugPrint('Web push request failed (${response.statusCode})');
+        debugPrint('Push delivery request failed (${response.statusCode})');
       }
     } catch (_) {
-      debugPrint('Web push request failed');
+      debugPrint('Push delivery request failed');
     }
   }
 
@@ -216,25 +172,11 @@ class UserService {
       );
     }
 
-    final uid = cred.user!.uid;
-
-    // Reserve username
-    await _db.collection('usernames').doc(username.toLowerCase()).set({
-      'uid': uid,
-    });
-
-    // Create user profile
-    await _db.collection('users').doc(uid).set({
-      'username': username.toLowerCase(),
-      'displayName': displayName,
-      'displayNameLower': displayName.toLowerCase(),
-      'email': email,
-      'emailLower': email.toLowerCase(),
-      'phone': null,
-      'fcmToken': await _getFcmToken(),
-      'createdAt': FieldValue.serverTimestamp(),
-    });
-
+    await setupProfile(
+      username: username,
+      displayName: displayName,
+      email: email,
+    );
     return cred;
   }
 
@@ -247,33 +189,8 @@ class UserService {
       password: password,
     );
     final uid = cred.user!.uid;
-    // Only update token & backfill if profile already exists
-    // (avoid creating a bare doc that tricks hasProfile)
-    final doc = await _db.collection('users').doc(uid).get();
-    if (doc.exists && doc.data()?.containsKey('username') == true) {
-      await _updateFcmToken(uid);
-      await _backfillSearchFields(uid);
-    }
+    _refreshTokenInBackground(uid);
     return cred;
-  }
-
-  static Future<void> _backfillSearchFields(String uid) async {
-    try {
-      final doc = await _db.collection('users').doc(uid).get();
-      if (!doc.exists) return;
-      final data = doc.data()!;
-      final updates = <String, dynamic>{};
-      if (data['emailLower'] == null && data['email'] != null) {
-        updates['emailLower'] = (data['email'] as String).toLowerCase();
-      }
-      if (data['displayNameLower'] == null && data['displayName'] != null) {
-        updates['displayNameLower'] = (data['displayName'] as String)
-            .toLowerCase();
-      }
-      if (updates.isNotEmpty) {
-        await _db.collection('users').doc(uid).update(updates);
-      }
-    } catch (_) {}
   }
 
   // --- Phone Auth ---
@@ -311,7 +228,7 @@ class UserService {
       cred = await _auth.signInWithCredential(credential);
     }
 
-    await _updateFcmToken(cred.user!.uid);
+    _refreshTokenInBackground(cred.user!.uid);
     return cred;
   }
 
@@ -331,28 +248,34 @@ class UserService {
       throw Exception('Username already taken');
     }
 
-    await _db.collection('usernames').doc(username.toLowerCase()).set({
-      'uid': uid,
-    });
-
-    await _db.collection('users').doc(uid).set({
+    final display = {
       'username': username.toLowerCase(),
       'displayName': displayName,
       'displayNameLower': displayName.toLowerCase(),
-      'email': email,
-      'emailLower': email?.toLowerCase(),
-      'phone': phone,
-      'fcmToken': await _getFcmToken(),
       'createdAt': FieldValue.serverTimestamp(),
-    });
+    };
+    final batch = _db.batch();
+    batch.set(usernameDoc.reference, {'uid': uid});
+    batch.set(_db.collection('user_directory').doc(uid), display);
+    batch.set(_db.collection('users').doc(uid), {
+      ...display,
+      'email': email,
+      'phone': phone,
+    }, SetOptions(merge: true));
+    await batch.commit();
+    _refreshTokenInBackground(uid);
   }
 
   // --- User Profile ---
 
   static Future<UserProfile?> getProfile(String uid) async {
-    final doc = await _db.collection('users').doc(uid).get();
-    if (!doc.exists) return null;
-    return UserProfile.fromMap(uid, doc.data()!);
+    final doc = await _db
+        .collection(uid == _auth.currentUser?.uid ? 'users' : 'user_directory')
+        .doc(uid)
+        .get();
+    final data = doc.data();
+    if (data == null || data['username'] is! String) return null;
+    return UserProfile.fromMap(uid, data);
   }
 
   static Future<UserProfile?> getMyProfile() async {
@@ -361,17 +284,7 @@ class UserService {
     return getProfile(user.uid);
   }
 
-  static Future<bool> hasProfile() async {
-    final user = _auth.currentUser;
-    if (user == null || user.isAnonymous) return false;
-    final doc = await _db.collection('users').doc(user.uid).get();
-    if (!doc.exists) return false;
-    final data = doc.data();
-    // A doc with only fcmToken (from _updateFcmToken) is not a complete profile
-    return data != null &&
-        data.containsKey('username') &&
-        data.containsKey('email');
-  }
+  static Future<bool> hasProfile() async => await getMyProfile() != null;
 
   // --- Search Users ---
 
@@ -394,7 +307,7 @@ class UserService {
     try {
       // Search by username prefix (usernames are stored lowercase)
       final usernameSnap = await _db
-          .collection('users')
+          .collection('user_directory')
           .where('username', isGreaterThanOrEqualTo: qLower)
           .where('username', isLessThanOrEqualTo: '$qLower\uf8ff')
           .limit(10)
@@ -403,55 +316,19 @@ class UserService {
         addResult(doc);
       }
 
-      // Search by email (case-insensitive via emailLower field)
-      if (q.contains('@')) {
-        final emailSnap = await _db
-            .collection('users')
-            .where('emailLower', isEqualTo: qLower)
-            .limit(5)
-            .get();
-        for (final doc in emailSnap.docs) {
-          addResult(doc);
-        }
-        // Also try original email field in case emailLower doesn't exist yet
-        if (emailSnap.docs.isEmpty) {
-          final emailOrigSnap = await _db
-              .collection('users')
-              .where('email', isEqualTo: q)
-              .limit(5)
-              .get();
-          for (final doc in emailOrigSnap.docs) {
-            addResult(doc);
-          }
-        }
-      }
-
-      // Search by phone (exact match)
-      if (q.startsWith('+')) {
-        final phoneSnap = await _db
-            .collection('users')
-            .where('phone', isEqualTo: q)
-            .limit(5)
-            .get();
-        for (final doc in phoneSnap.docs) {
-          addResult(doc);
-        }
-      }
-
-      // Search by display name prefix (case-insensitive)
-      if (!q.contains('@') && !q.startsWith('+')) {
+      if (results.length < 10) {
         final nameSnap = await _db
-            .collection('users')
+            .collection('user_directory')
             .where('displayNameLower', isGreaterThanOrEqualTo: qLower)
             .where('displayNameLower', isLessThanOrEqualTo: '$qLower\uf8ff')
-            .limit(10)
+            .limit(10 - results.length)
             .get();
         for (final doc in nameSnap.docs) {
           addResult(doc);
         }
       }
-    } catch (e) {
-      debugPrint('Search error: $e');
+    } catch (_) {
+      debugPrint('User directory search failed');
     }
 
     return results;
@@ -483,8 +360,14 @@ class UserService {
         .get();
     if (pendingSnap.docs.isNotEmpty) throw Exception('Request already sent');
 
-    // Create friend request
-    await _db.collection('friend_requests').add({
+    final requestRef = _db.collection('friend_requests').doc();
+    final notifRef = _db
+        .collection('notifications')
+        .doc(toUid)
+        .collection('items')
+        .doc();
+    final batch = _db.batch();
+    batch.set(requestRef, {
       'fromUid': myUid,
       'fromUsername': myProfile.username,
       'fromDisplayName': myProfile.displayName,
@@ -492,36 +375,20 @@ class UserService {
       'status': 'pending',
       'timestamp': FieldValue.serverTimestamp(),
     });
-
-    // Create notification for target user
-    final notifRef = await _db
-        .collection('notifications')
-        .doc(toUid)
-        .collection('items')
-        .add({
-          'type': 'friend_request',
-          'fromUid': myUid,
-          'fromUsername': myProfile.username,
-          'message': '${myProfile.displayName} sent you a friend request',
-          'read': false,
-          'timestamp': FieldValue.serverTimestamp(),
-        });
-
-    final webPush = _sendWebPush(
+    batch.set(notifRef, {
+      'type': 'friend_request',
+      'fromUid': myUid,
+      'fromUsername': myProfile.username,
+      'friendRequestId': requestRef.id,
+      'message': '${myProfile.displayName} sent you a friend request',
+      'read': false,
+      'timestamp': FieldValue.serverTimestamp(),
+    });
+    await batch.commit();
+    await _dispatchNotification(
       recipientUid: toUid,
       notificationId: notifRef.id,
     );
-    final toProfile = await getProfile(toUid);
-    final toToken = toProfile?.fcmToken;
-    if (toToken != null && toToken.isNotEmpty) {
-      await _sendPushNotification(
-        fcmToken: toToken,
-        title: 'Friend Request',
-        message: '${myProfile.displayName} sent you a friend request',
-        data: {'type': 'friend_request'},
-      );
-    }
-    await webPush;
   }
 
   static Future<void> acceptFriendRequest(FriendRequest request) async {
@@ -529,13 +396,10 @@ class UserService {
     final myProfile = await getProfile(myUid);
     final fromProfile = await getProfile(request.fromUid);
 
-    // Update request status
-    await _db.collection('friend_requests').doc(request.id).update({
+    final batch = _db.batch();
+    batch.update(_db.collection('friend_requests').doc(request.id), {
       'status': 'accepted',
     });
-
-    // Add to both users' friend lists
-    final batch = _db.batch();
     batch.set(
       _db
           .collection('friends')
@@ -546,6 +410,7 @@ class UserService {
         'username': fromProfile?.username ?? '',
         'displayName': fromProfile?.displayName ?? '',
         'addedAt': FieldValue.serverTimestamp(),
+        'requestId': request.id,
       },
     );
     batch.set(
@@ -558,6 +423,7 @@ class UserService {
         'username': myProfile?.username ?? '',
         'displayName': myProfile?.displayName ?? '',
         'addedAt': FieldValue.serverTimestamp(),
+        'requestId': request.id,
       },
     );
     await batch.commit();
@@ -654,24 +520,10 @@ class UserService {
           'timestamp': FieldValue.serverTimestamp(),
         });
 
-    final webPush = _sendWebPush(
+    await _dispatchNotification(
       recipientUid: toUid,
       notificationId: notifRef.id,
     );
-    final recipientProfile = await getProfile(toUid);
-    final recipientToken = recipientProfile?.fcmToken;
-    if (recipientToken != null && recipientToken.isNotEmpty) {
-      final msg =
-          '${myProfile.displayName} shared ${files.length} file${files.length == 1 ? "" : "s"}. Open FileBeam to review.';
-      await _sendPushNotification(
-        fcmToken: recipientToken,
-        title: 'File Transfer Request',
-        message: msg,
-        data: {'type': 'transfer_request', 'sid': sid, 'secret': secret},
-      );
-    }
-
-    await webPush;
     return notifRef.id;
   }
 
@@ -713,29 +565,60 @@ class UserService {
     }
   }
 
+  static void _refreshTokenInBackground(String uid) {
+    _updateFcmToken(uid).catchError((Object _) {
+      debugPrint('Push registration could not be refreshed');
+    });
+  }
+
   static Future<void> _updateFcmToken(String uid) async {
     final token = await _getFcmToken();
-    if (token != null) {
-      await _db.collection('users').doc(uid).set({
-        'fcmToken': token,
-      }, SetOptions(merge: true));
-    }
+    if (token == null || _auth.currentUser?.uid != uid) return;
+    final ref = _db.collection('users').doc(uid);
+    await _db.runTransaction((tx) async {
+      final data = (await tx.get(ref)).data();
+      if (data?['username'] is String &&
+          data?['fcmToken'] != token &&
+          _auth.currentUser?.uid == uid) {
+        tx.update(ref, {'fcmToken': token});
+      }
+    });
   }
 
   static Future<void> refreshFcmToken() async {
     final user = _auth.currentUser;
-    if (user != null && !user.isAnonymous) {
-      // Only update if profile exists (has username), avoid creating bare docs
-      final doc = await _db.collection('users').doc(user.uid).get();
-      if (doc.exists && doc.data()?.containsKey('username') == true) {
-        await _updateFcmToken(user.uid);
-      }
-    }
+    if (user != null && !user.isAnonymous) _refreshTokenInBackground(user.uid);
   }
 
   // --- Logout ---
 
   static Future<void> logout() async {
+    final user = _auth.currentUser;
+    if (user != null && !user.isAnonymous) {
+      try {
+        final token = await _getFcmToken();
+        if (token != null) {
+          final ref = _db.collection('users').doc(user.uid);
+          try {
+            await _db
+                .runTransaction((tx) async {
+                  if ((await tx.get(ref)).data()?['fcmToken'] == token) {
+                    tx.update(ref, {'fcmToken': FieldValue.delete()});
+                  }
+                })
+                .timeout(const Duration(seconds: 3));
+          } finally {
+            // Native registrations still use the FCM token from getToken.
+            // ignore: deprecated_member_use
+            await FirebaseMessaging.instance.deleteToken().timeout(
+              const Duration(seconds: 3),
+            );
+          }
+        }
+      } catch (_) {
+        debugPrint('Push registration cleanup could not be confirmed');
+      }
+    }
     await _auth.signOut();
     // Sign in anonymously again for basic functionality
     await _auth.signInAnonymously();
