@@ -20,6 +20,10 @@ class FriendsScreenState extends State<FriendsScreen> {
   List<UserProfile> _searchResults = [];
   bool _loadingFriends = true;
   bool _loadingRequests = true;
+  bool _friendsLoadFailed = false;
+  bool _requestsLoadFailed = false;
+  int _friendsLoadVersion = 0;
+  int _requestsLoadVersion = 0;
   bool _searching = false;
 
   final _searchCtrl = TextEditingController();
@@ -60,21 +64,45 @@ class FriendsScreenState extends State<FriendsScreen> {
   }
 
   Future<void> _loadFriends() async {
-    final friends = await UserService.getFriends();
-    if (!mounted) return;
-    setState(() {
-      _friends = friends;
-      _loadingFriends = false;
-    });
+    final version = ++_friendsLoadVersion;
+    setState(() => _loadingFriends = true);
+    try {
+      final friends = await UserService.getFriends();
+      if (!mounted || version != _friendsLoadVersion) return;
+      setState(() {
+        _friends = friends;
+        _friendsLoadFailed = false;
+        _loadingFriends = false;
+      });
+    } catch (error) {
+      if (!mounted || version != _friendsLoadVersion) return;
+      debugPrint('Could not load friends: $error');
+      setState(() {
+        _friendsLoadFailed = true;
+        _loadingFriends = false;
+      });
+    }
   }
 
   Future<void> _loadRequests() async {
-    final requests = await UserService.getPendingRequests();
-    if (!mounted) return;
-    setState(() {
-      _requests = requests;
-      _loadingRequests = false;
-    });
+    final version = ++_requestsLoadVersion;
+    setState(() => _loadingRequests = true);
+    try {
+      final requests = await UserService.getPendingRequests();
+      if (!mounted || version != _requestsLoadVersion) return;
+      setState(() {
+        _requests = requests;
+        _requestsLoadFailed = false;
+        _loadingRequests = false;
+      });
+    } catch (error) {
+      if (!mounted || version != _requestsLoadVersion) return;
+      debugPrint('Could not load friend requests: $error');
+      setState(() {
+        _requestsLoadFailed = true;
+        _loadingRequests = false;
+      });
+    }
   }
 
   void _onSearchChanged(String query) {
@@ -286,6 +314,8 @@ class FriendsScreenState extends State<FriendsScreen> {
             const SizedBox(height: 10),
             if (_loadingRequests)
               const LinearProgressIndicator()
+            else if (_requestsLoadFailed)
+              _retryCard('Could not load friend requests', _loadRequests)
             else if (_requests.isEmpty)
               _emptyCard(
                 context,
@@ -315,18 +345,21 @@ class FriendsScreenState extends State<FriendsScreen> {
             Row(
               children: [
                 Expanded(child: _sectionTitle(context, 'Your friends')),
-                Text(
-                  '${_friends.length}',
-                  style: TextStyle(
-                    color: cs.onSurfaceVariant,
-                    fontWeight: FontWeight.w600,
+                if (!_loadingFriends && !_friendsLoadFailed)
+                  Text(
+                    '${_friends.length}',
+                    style: TextStyle(
+                      color: cs.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
               ],
             ),
             const SizedBox(height: 10),
             if (_loadingFriends)
               const LinearProgressIndicator()
+            else if (_friendsLoadFailed)
+              _retryCard('Could not load friends', _loadFriends)
             else if (_friends.isEmpty)
               _emptyCard(
                 context,
@@ -362,6 +395,15 @@ class FriendsScreenState extends State<FriendsScreen> {
               ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _retryCard(String title, VoidCallback retry) {
+    return Card(
+      child: ListTile(
+        title: Text(title),
+        trailing: TextButton(onPressed: retry, child: const Text('Retry')),
       ),
     );
   }

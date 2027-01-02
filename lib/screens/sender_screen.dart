@@ -1002,17 +1002,11 @@ class _SenderScreenState extends State<SenderScreen> {
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
             children: [
-              if (widget.incomingRequests.isNotEmpty) ...[
-                _buildIncomingRequests(context),
-                const SizedBox(height: 16),
-              ],
+              _buildIncomingRequests(context),
+              const SizedBox(height: 16),
               _buildFilePicker(),
               const SizedBox(height: 16),
               _buildReceiveCard(context),
-              if (widget.incomingRequests.isEmpty) ...[
-                const SizedBox(height: 16),
-                _buildIncomingRequests(context),
-              ],
             ],
           ),
         ),
