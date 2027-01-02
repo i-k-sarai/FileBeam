@@ -1,9 +1,8 @@
+import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:open_file/open_file.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 
@@ -15,9 +14,12 @@ import '../services/vault_database.dart';
 import '../services/vault_service.dart';
 import '../transfer.dart';
 import '../widgets/media_viewer.dart';
+import '../widgets/image_gallery_screen.dart';
 import '../widgets/file_thumbnail.dart';
 import '../widgets/recycle_bin_screen.dart';
 import '../widgets/apple_back_button.dart';
+import '../widgets/filebeam_design.dart';
+import 'storage_screen.dart';
 
 class VaultScreen extends StatefulWidget {
   const VaultScreen({super.key});
@@ -26,7 +28,7 @@ class VaultScreen extends StatefulWidget {
   State<VaultScreen> createState() => _VaultScreenState();
 }
 
-enum _VaultState { loading, setup, locked, unlocked }
+enum _VaultState { loading, unavailable, setup, locked, unlocked }
 
 class _VaultScreenState extends State<VaultScreen> {
   _VaultState _state = _VaultState.loading;
@@ -49,17 +51,21 @@ class _VaultScreenState extends State<VaultScreen> {
   void dispose() {
     _passwordController.dispose();
     _confirmController.dispose();
-    VaultService.cleanupAllTempFiles();
     FileThumbnail.clearVaultCache();
     super.dispose();
   }
 
   Future<void> _checkState() async {
-    final hasPassword = await VaultService.isPasswordSet();
-    if (!mounted) return;
-    setState(() {
-      _state = hasPassword ? _VaultState.locked : _VaultState.setup;
-    });
+    try {
+      final hasPassword = await VaultService.isPasswordSet();
+      if (!mounted) return;
+      setState(() {
+        _state = hasPassword ? _VaultState.locked : _VaultState.setup;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _state = _VaultState.unavailable);
+    }
   }
 
   Future<void> _handleSetup() async {
@@ -103,24 +109,16 @@ class _VaultScreenState extends State<VaultScreen> {
     });
   }
 
-  static const _imageExts = {
-    'jpg',
-    'jpeg',
-    'png',
-    'gif',
-    'webp',
-    'bmp',
-    'heic',
-  };
   static const _videoExts = {'mp4', 'mov', 'avi', 'mkv', 'webm', '3gp'};
 
   String _ext(String name) =>
       name.contains('.') ? name.split('.').last.toLowerCase() : '';
 
-  bool _isImage(String name) => _imageExts.contains(_ext(name));
+  bool _isImage(String name) => MediaViewerScreen.isImage(name);
   bool _isVideo(String name) => _videoExts.contains(_ext(name));
 
-  Future<void> _openFile(VaultItem item) async {
+  Future<void> _openFile(VaultItem item, {List<VaultItem>? gallery}) async {
+    if (!mounted || _state != _VaultState.unlocked) return;
     final encFile = File(item.vaultPath);
     if (!encFile.existsSync()) {
       if (mounted) {
@@ -134,106 +132,131 @@ class _VaultScreenState extends State<VaultScreen> {
     }
 
     if (_isImage(item.fileName)) {
-      await _viewImage(item);
+      await _viewImage(item, gallery ?? _items);
     } else if (_isVideo(item.fileName)) {
       await _viewVideo(item);
     } else {
-      await _openExternal(item);
+      await _shareDecrypted(item, unsupportedPreview: true);
     }
   }
 
-  Future<void> _viewImage(VaultItem item) async {
-    try {
-      final encrypted = await File(item.vaultPath).readAsBytes();
-      final bytes = await VaultCrypto.decrypt(encrypted);
-      if (!mounted) return;
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => _VaultImageViewer(
-            fileName: item.fileName,
-            bytes: bytes,
-            onShare: () => _shareDecrypted(item),
-          ),
-        ),
-      );
-    } catch (e) {
-      if (mounted) {
-        AppFeedback.show(
-          context,
-          message: 'Could not decrypt file.',
-          type: FeedbackType.error,
-        );
-      }
+  Future<void> _viewImage(VaultItem item, List<VaultItem> gallery) async {
+    final images = gallery.where((entry) => _isImage(entry.fileName)).toList();
+    var index = images.indexWhere((entry) => entry.id == item.id);
+    if (index < 0) {
+      images.add(item);
+      index = images.length - 1;
     }
+
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ImageGalleryScreen(
+          initialIndex: index,
+          images: [
+            for (final entry in images)
+              GalleryImage(
+                name: entry.fileName,
+                loadBytes: () async => VaultCrypto.decrypt(
+                  await File(entry.vaultPath).readAsBytes(),
+                ),
+                onShare: () => _shareDecrypted(entry),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _viewVideo(VaultItem item) async {
-    String? tempPath;
+    String? path;
     try {
-      tempPath = await VaultService.decryptToTemp(item);
-      if (tempPath == null || !mounted) return;
-      Navigator.push(
+      path = await VaultService.decryptToTemp(item);
+      if (path == null || !mounted) return;
+      final playbackPath = path;
+      await Navigator.push<void>(
         context,
         MaterialPageRoute(
           builder: (_) => _VaultVideoPlayer(
             fileName: item.fileName,
-            filePath: tempPath!,
+            filePath: playbackPath,
             onShare: () => _shareDecrypted(item),
-            onDispose: () => VaultService.cleanupTempFile(tempPath!),
           ),
         ),
       );
-    } catch (e) {
-      if (tempPath != null) VaultService.cleanupTempFile(tempPath);
+    } catch (_) {
       if (mounted) {
         AppFeedback.show(
           context,
-          message: 'Could not decrypt file.',
+          message: 'Could not open this Vault video.',
           type: FeedbackType.error,
         );
       }
+    } finally {
+      if (path != null) await VaultService.cleanupTempFile(path);
     }
   }
 
-  Future<void> _openExternal(VaultItem item) async {
-    String? tempPath;
+  Future<void> _shareDecrypted(
+    VaultItem item, {
+    bool unsupportedPreview = false,
+  }) async {
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Share a decrypted copy?'),
+        content: Text(
+          unsupportedPreview
+              ? 'FileBeam cannot preview this file. Sharing gives the receiving app a readable copy outside the Vault.'
+              : 'The receiving app will get a readable copy outside the Vault.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Share copy'),
+          ),
+        ],
+      ),
+    );
+    if (approved != true || !mounted || _state != _VaultState.unlocked) return;
+    String? path;
+    var shared = false;
     try {
-      tempPath = await VaultService.decryptToTemp(item);
-      if (tempPath == null) {
-        if (mounted) {
-          AppFeedback.show(
-            context,
-            message: 'Could not decrypt file.',
-            type: FeedbackType.error,
-          );
-        }
-        return;
-      }
-      final result = await OpenFile.open(tempPath);
-      if (result.type != ResultType.done && mounted) {
-        await SharePlus.instance.share(ShareParams(files: [XFile(tempPath)]));
-      }
+      path = await VaultService.decryptToTemp(item, forSharing: true);
+      if (path == null || !mounted) return;
+      final result = await SharePlus.instance.share(
+        ShareParams(files: [XFile(path)]),
+      );
+      shared = result.status != ShareResultStatus.dismissed;
     } catch (_) {
-      if (mounted && tempPath != null) {
-        await SharePlus.instance.share(ShareParams(files: [XFile(tempPath)]));
+      if (mounted) {
+        AppFeedback.show(
+          context,
+          message: 'Could not share this Vault file.',
+          type: FeedbackType.error,
+        );
       }
     } finally {
-      if (tempPath != null) {
-        Future.delayed(const Duration(seconds: 30), () {
-          VaultService.cleanupTempFile(tempPath!);
-        });
+      if (path != null) {
+        final exportPath = path;
+        unawaited(
+          Future<void>.delayed(
+            shared ? const Duration(seconds: 30) : Duration.zero,
+            () async {
+              try {
+                await VaultService.cleanupTempFile(exportPath);
+              } on FileSystemException {
+                // Startup retries if the share target still holds a file open.
+              }
+            },
+          ),
+        );
       }
     }
-  }
-
-  Future<void> _shareDecrypted(VaultItem item) async {
-    final tempPath = await VaultService.decryptToTemp(item);
-    if (tempPath == null) return;
-    await SharePlus.instance.share(ShareParams(files: [XFile(tempPath)]));
-    Future.delayed(const Duration(seconds: 30), () {
-      VaultService.cleanupTempFile(tempPath);
-    });
   }
 
   Future<void> _deletePermanently(String id) async {
@@ -517,18 +540,8 @@ class _VaultScreenState extends State<VaultScreen> {
                 icon: const Icon(Icons.close_rounded),
               )
             : fileBeamBackButton(context),
-        title: Row(
-          children: [
-            if (!_selectionMode) ...[
-              Icon(Icons.shield_rounded, color: cs.primary, size: 22),
-              const SizedBox(width: 8),
-            ],
-            Text(
-              _selectionMode ? '${_selectedIds.length} selected' : 'Vault',
-              style: Theme.of(context).textTheme.titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.4),
-            ),
-          ],
+        title: Text(
+          _selectionMode ? '${_selectedIds.length} selected' : 'Vault',
         ),
         actions: _selectionMode
             ? [
@@ -549,15 +562,30 @@ class _VaultScreenState extends State<VaultScreen> {
       ),
       body: switch (_state) {
         _VaultState.loading => const Center(child: CircularProgressIndicator()),
+        _VaultState.unavailable => Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('Vault storage is unavailable'),
+              TextButton(
+                onPressed: _checkState,
+                child: const Text('Try again'),
+              ),
+            ],
+          ),
+        ),
         _VaultState.setup => _buildSetup(),
         _VaultState.locked => _buildLocked(),
         _VaultState.unlocked => _buildGallery(),
       },
-      floatingActionButton: _state == _VaultState.unlocked && !_selectionMode
-          ? FloatingActionButton(
-              onPressed: _importFromGallery,
-              tooltip: 'Import from gallery',
-              child: const Icon(Icons.add_photo_alternate_outlined),
+      bottomNavigationBar: _state == _VaultState.unlocked && !_selectionMode
+          ? SafeArea(
+              minimum: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+              child: FilledButton.icon(
+                onPressed: _importFromGallery,
+                icon: const Icon(Icons.add_rounded),
+                label: const Text('Import files'),
+              ),
             )
           : null,
     );
@@ -593,10 +621,7 @@ class _VaultScreenState extends State<VaultScreen> {
             const SizedBox(height: 8),
             Text(
               'Create a password to protect your hidden files. This is separate from your app lock.',
-              style: TextStyle(
-                color: cs.onSurface.withValues(alpha: 0.6),
-                fontSize: 14,
-              ),
+              style: TextStyle(color: cs.onSurfaceVariant, fontSize: 14),
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 28),
@@ -641,75 +666,60 @@ class _VaultScreenState extends State<VaultScreen> {
     );
   }
 
-  Widget _buildLocked() {
-    final cs = Theme.of(context).colorScheme;
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                color: cs.primaryContainer,
-                borderRadius: BorderRadius.circular(24),
-              ),
-              child: Icon(
-                Icons.lock_rounded,
-                color: cs.onPrimaryContainer,
-                size: 34,
-              ),
-            ),
-            const SizedBox(height: 20),
-            Text(
-              'Vault is locked',
-              style: Theme.of(context).textTheme.titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Enter your vault password to access hidden files.',
-              style: TextStyle(
-                color: cs.onSurface.withValues(alpha: 0.6),
-                fontSize: 14,
-              ),
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: 28),
-            TextField(
-              controller: _passwordController,
-              obscureText: _obscure,
-              onSubmitted: (_) => _handleUnlock(),
-              decoration: InputDecoration(
-                labelText: 'Password',
-                prefixIcon: const Icon(Icons.key_rounded),
-                suffixIcon: IconButton(
-                  icon: Icon(
-                    _obscure ? Icons.visibility_off : Icons.visibility,
-                  ),
-                  onPressed: () => setState(() => _obscure = !_obscure),
-                ),
-              ),
-            ),
-            if (_error != null) ...[
-              const SizedBox(height: 10),
-              Text(_error!, style: TextStyle(color: cs.error, fontSize: 12)),
-            ],
-            const SizedBox(height: 24),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: _handleUnlock,
-                child: const Text('Unlock'),
-              ),
-            ),
-          ],
+  Widget _buildLocked() => FileBeamFlow(
+    content: [
+      const FileBeamSummary(
+        title: 'Unlock your vault',
+        detail: 'Enter your vault password to view private files.',
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: Icon(Icons.shield_rounded),
+        ),
+      ),
+      const SizedBox(height: 20),
+      TextField(
+        controller: _passwordController,
+        obscureText: _obscure,
+        onSubmitted: (_) => _handleUnlock(),
+        decoration: InputDecoration(
+          labelText: 'Vault password',
+          prefixIcon: const Icon(Icons.lock_outline),
+          errorText: _error,
+          suffixIcon: IconButton(
+            icon: Icon(_obscure ? Icons.visibility_off : Icons.visibility),
+            tooltip: _obscure ? 'Show password' : 'Hide password',
+            onPressed: () => setState(() => _obscure = !_obscure),
+          ),
+        ),
+      ),
+    ],
+    actions: [
+      FilledButton(onPressed: _handleUnlock, child: const Text('Unlock vault')),
+    ],
+  );
+
+  Future<void> _openVaultStorage() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => StorageScreen.vault(
+          openVaultBin: _openBin,
+          openVaultFile: (item, gallery) => _openFile(item, gallery: gallery),
         ),
       ),
     );
+    if (mounted) await _loadItems();
   }
+
+  Widget _vaultStorageTile() => Card(
+    child: ListTile(
+      leading: const Icon(Icons.storage_rounded),
+      title: const Text('Vault storage'),
+      subtitle: const Text('Sort by size'),
+      trailing: const Icon(Icons.chevron_right_rounded),
+      onTap: _openVaultStorage,
+    ),
+  );
 
   Widget _buildGallery() {
     final cs = Theme.of(context).colorScheme;
@@ -743,6 +753,7 @@ class _VaultScreenState extends State<VaultScreen> {
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 20),
+          _vaultStorageTile(),
           RecycleBinTile(onTap: _openBin),
           _buildVaultSettings(cs),
         ],
@@ -760,20 +771,11 @@ class _VaultScreenState extends State<VaultScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  'Hidden files',
-                  style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.8,
-                  ),
+                FileBeamSummary(
+                  title: 'Private files',
+                  detail:
+                      '${_items.length} file${_items.length == 1 ? '' : 's'} · ${formatBytes(_items.fold<int>(0, (sum, item) => sum + item.fileSize))}',
                 ),
-                const SizedBox(height: 5),
-                Text(
-                  '${_items.length} item${_items.length == 1 ? '' : 's'} in your vault',
-                  style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
-                ),
-                const SizedBox(height: 14),
-                RecycleBinTile(onTap: _openBin),
               ],
             ),
           );
@@ -781,7 +783,14 @@ class _VaultScreenState extends State<VaultScreen> {
 
         // Footer: vault settings
         if (index == _items.length + 1) {
-          return _buildVaultSettings(cs);
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _vaultStorageTile(),
+              RecycleBinTile(onTap: _openBin),
+              _buildVaultSettings(cs),
+            ],
+          );
         }
 
         final item = _items[index - 1];
@@ -885,10 +894,7 @@ class _VaultScreenState extends State<VaultScreen> {
                 ),
                 subtitle: Text(
                   'Update your vault password',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: cs.onSurface.withValues(alpha: 0.6),
-                  ),
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
                 onTap: _changePassword,
               ),
@@ -900,67 +906,17 @@ class _VaultScreenState extends State<VaultScreen> {
   }
 }
 
-// ─── In-app image viewer ───
-
-class _VaultImageViewer extends StatelessWidget {
-  final String fileName;
-  final Uint8List bytes;
-  final VoidCallback onShare;
-
-  const _VaultImageViewer({
-    required this.fileName,
-    required this.bytes,
-    required this.onShare,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: MediaViewerAppBar(title: fileName, onShare: onShare),
-      body: InteractiveViewer(
-        minScale: 0.5,
-        maxScale: 5.0,
-        child: Center(
-          child: Image.memory(
-            bytes,
-            fit: BoxFit.contain,
-            errorBuilder: (_, _, _) => Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  Icons.broken_image_outlined,
-                  size: 48,
-                  color: cs.onSurface.withValues(alpha: 0.4),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  'Unable to display image',
-                  style: TextStyle(color: cs.onSurface.withValues(alpha: 0.5)),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 // ─── In-app video player ───
 
 class _VaultVideoPlayer extends StatefulWidget {
   final String fileName;
   final String filePath;
   final VoidCallback onShare;
-  final VoidCallback onDispose;
 
   const _VaultVideoPlayer({
     required this.fileName,
     required this.filePath,
     required this.onShare,
-    required this.onDispose,
   });
 
   @override
@@ -976,7 +932,8 @@ class _VaultVideoPlayerState extends State<_VaultVideoPlayer> {
     super.initState();
     _controller = VideoPlayerController.file(File(widget.filePath))
       ..initialize().then((_) {
-        if (mounted) setState(() => _initialized = true);
+        if (!mounted) return;
+        setState(() => _initialized = true);
         _controller.play();
       });
   }
@@ -984,7 +941,6 @@ class _VaultVideoPlayerState extends State<_VaultVideoPlayer> {
   @override
   void dispose() {
     _controller.dispose();
-    widget.onDispose();
     super.dispose();
   }
 

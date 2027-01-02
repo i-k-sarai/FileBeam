@@ -170,6 +170,31 @@ class HistoryService {
     return record;
   }
 
+  /// Registers an existing file so it can participate in the recycle-bin
+  /// lifecycle. Used for legacy/orphaned files found by Storage.
+  static Future<TransferRecord> registerExistingFile({
+    required String filePath,
+    String? fileName,
+    int? fileSize,
+  }) async {
+    final file = File(filePath);
+    final records = await getHistory();
+    final existing = records.where((record) => record.filePath == filePath);
+    if (existing.isNotEmpty) return existing.first;
+    final stat = await file.stat();
+    final record = TransferRecord(
+      id: 'storage-${DateTime.now().microsecondsSinceEpoch}',
+      fileName: fileName ?? file.uri.pathSegments.last,
+      fileSize: fileSize ?? stat.size,
+      direction: 'stored',
+      timestamp: stat.modified,
+      filePath: filePath,
+    );
+    records.insert(0, record);
+    await _saveHistory(records);
+    return record;
+  }
+
   static Future<String> _saveTransferFile(
     String fileName,
     List<int> fileData,

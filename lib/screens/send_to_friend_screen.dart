@@ -20,10 +20,17 @@ import '../transfer.dart';
 import '../widgets/log_viewer.dart';
 import '../widgets/apple_back_button.dart';
 import '../widgets/transfer_progress_panel.dart';
+import '../widgets/filebeam_design.dart';
 
 class SendToFriendScreen extends StatefulWidget {
   final UserProfile friend;
-  const SendToFriendScreen({super.key, required this.friend});
+  final List<TransferFile> initialFiles;
+
+  const SendToFriendScreen({
+    super.key,
+    required this.friend,
+    this.initialFiles = const [],
+  });
 
   @override
   State<SendToFriendScreen> createState() => _SendToFriendScreenState();
@@ -46,7 +53,7 @@ enum _State {
 
 class _SendToFriendScreenState extends State<SendToFriendScreen> {
   _State _state = _State.pickFiles;
-  List<TransferFile> _files = [];
+  late List<TransferFile> _files = List.of(widget.initialFiles);
   bool _isPickingFiles = false;
   int _pickCompleted = 0;
   int _pickTotal = 0;
@@ -191,7 +198,9 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         await WidgetsBinding.instance.endOfFrame;
         var path = pickedFile.path;
         if (path == null) {
-          final tempDir = await Directory.systemTemp.createTemp('filebeam_pick_');
+          final tempDir = await Directory.systemTemp.createTemp(
+            'filebeam_pick_',
+          );
           final tempFile = File('${tempDir.path}/${pickedFile.name}');
           final sink = tempFile.openWrite();
           await sink.addStream(pickedFile.readAsByteStream());
@@ -404,9 +413,11 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                 );
           hashedBytes += file.size;
           if (mounted) {
-            setState(() => _preparationPercent = totalHashBytes == 0
-                ? 100
-                : (hashedBytes * 100 / totalHashBytes).round());
+            setState(
+              () => _preparationPercent = totalHashBytes == 0
+                  ? 100
+                  : (hashedBytes * 100 / totalHashBytes).round(),
+            );
           }
           manifest.add(
             FileManifestEntry(
@@ -685,56 +696,62 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
 
       setState(() => _state = _State.waiting);
 
-      _cleanupSub = onSessionChange(sid, (session) async {
-        if (!mounted) return;
-        if (session == null) {
-          setState(() {
-            _state = _State.error;
-            _error = 'Session was deleted.';
-          });
-          return;
-        }
-
-        if (session.status == 'joined' && !_peerCreated) {
-          _peerCreated = true;
-          setState(() => _state = _State.connecting);
-
-          _peer = PeerManager(
-            sid: sid,
-            uid: uid,
-            role: 'sender',
-            callbacks: PeerCallbacks(
-              onDataChannelOpen: _onDataChannelOpen,
-              onDataChannelClose: _onDataChannelClose,
-              onDataChannelMessage: _onDataChannelMessage,
-              onConnectionFailed: _onConnectionFailed,
-              onConnectionStateChange: (_) {},
-              onDiagnostic: _log.info,
-            ),
-          );
-
-          try {
-            await _peer!.createAsSender();
-          } catch (error) {
-            _log.error('Failed to create sender peer connection: $error');
-            await _failTransfer('WebRTC setup failed: $error');
+      _cleanupSub = onSessionChange(
+        sid,
+        (session) async {
+          if (!mounted) return;
+          if (session == null) {
+            setState(() {
+              _state = _State.error;
+              _error = 'Session was deleted.';
+            });
+            return;
           }
-        }
-        if (session.status == 'rejected' && mounted) {
-          _completionTimer?.cancel();
-          setState(() => _state = _State.rejected);
-          AppFeedback.show(
-            context,
-            message: '${widget.friend.displayName} declined.',
-            type: FeedbackType.info,
+
+          if (session.status == 'joined' && !_peerCreated) {
+            _peerCreated = true;
+            setState(() => _state = _State.connecting);
+
+            _peer = PeerManager(
+              sid: sid,
+              uid: uid,
+              role: 'sender',
+              callbacks: PeerCallbacks(
+                onDataChannelOpen: _onDataChannelOpen,
+                onDataChannelClose: _onDataChannelClose,
+                onDataChannelMessage: _onDataChannelMessage,
+                onConnectionFailed: _onConnectionFailed,
+                onConnectionStateChange: (_) {},
+                onDiagnostic: _log.info,
+              ),
+            );
+
+            try {
+              await _peer!.createAsSender();
+            } catch (error) {
+              _log.error('Failed to create sender peer connection: $error');
+              await _failTransfer('WebRTC setup failed: $error');
+            }
+          }
+          if (session.status == 'rejected' && mounted) {
+            _completionTimer?.cancel();
+            setState(() => _state = _State.rejected);
+            AppFeedback.show(
+              context,
+              message: '${widget.friend.displayName} declined.',
+              type: FeedbackType.info,
+            );
+          } else if (session.status == 'failed' && _state != _State.error) {
+            _failTransfer('Transfer failed on the recipient\u2019s device.');
+          }
+        },
+        onError: (error, stackTrace) {
+          _log.error('Firestore session listener failed: $error');
+          _failTransfer(
+            'Signaling failed while waiting for the receiver: $error',
           );
-        } else if (session.status == 'failed' && _state != _State.error) {
-          _failTransfer('Transfer failed on the recipient\u2019s device.');
-        }
-      }, onError: (error, stackTrace) {
-        _log.error('Firestore session listener failed: $error');
-        _failTransfer('Signaling failed while waiting for the receiver: $error');
-      });
+        },
+      );
     } catch (e, stack) {
       debugPrint('[SendToFriend] ERROR: $e');
       debugPrint('[SendToFriend] STACK: $stack');
@@ -829,10 +846,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                 const SizedBox(height: 4),
                 Text(
                   '${file.type.toUpperCase()} \u00b7 ${formatBytes(file.size)}',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: cs.onSurface.withValues(alpha: 0.55),
-                  ),
+                  style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
                 ),
                 const SizedBox(height: 20),
                 SizedBox(
@@ -887,50 +901,13 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-
     return Scaffold(
       appBar: AppBar(
         leading: fileBeamBackButton(context),
-        title: Row(
-          children: [
-            CircleAvatar(
-              radius: 16,
-              backgroundColor: cs.primaryContainer,
-              foregroundColor: cs.onPrimaryContainer,
-              child: Text(
-                widget.friend.displayName.isEmpty
-                    ? '?'
-                    : widget.friend.displayName[0].toUpperCase(),
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    widget.friend.displayName,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  Text(
-                    '@${widget.friend.username}',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: cs.onSurface.withValues(alpha: 0.5),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+        title: Text(
+          _state == _State.pickFiles
+              ? 'Send to a friend'
+              : widget.friend.displayName,
         ),
         actions: [
           if (_state != _State.pickFiles)
@@ -954,15 +931,21 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
       ),
       body: SafeArea(
         child: _state == _State.pickFiles
-            ? SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
-                child: Align(
-                  alignment: Alignment.topCenter,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 480),
-                    child: _buildBody(),
+            ? FileBeamFlow(
+                content: [_buildFilePicker()],
+                actions: [
+                  if (_files.isNotEmpty)
+                    FilledButton(
+                      onPressed: _isPickingFiles ? null : _startSession,
+                      child: Text('Send to ${widget.friend.displayName}'),
+                    ),
+                  OutlinedButton(
+                    onPressed: _isPickingFiles ? null : _showPickerOptions,
+                    child: Text(
+                      _files.isEmpty ? 'Add files' : 'Add more files',
+                    ),
                   ),
-                ),
+                ],
               )
             : Center(
                 child: SingleChildScrollView(
@@ -1016,82 +999,10 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Info row
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            color: cs.primaryContainer.withValues(alpha: 0.35),
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Row(
-            children: [
-              Icon(Icons.lock_outline, size: 16, color: cs.primary),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Direct end-to-end encrypted transfer',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: cs.onSurface.withValues(alpha: 0.65),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 20),
-        // File picker card
-        GestureDetector(
-          onTap: _isPickingFiles ? null : _showPickerOptions,
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(20, 22, 20, 18),
-            decoration: BoxDecoration(
-              color: cs.surfaceContainer,
-              border: Border.all(color: cs.outlineVariant),
-              borderRadius: BorderRadius.circular(24),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Container(
-                  width: 48,
-                  height: 48,
-                  decoration: BoxDecoration(
-                    color: cs.primaryContainer,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: Icon(
-                    Icons.drive_folder_upload_outlined,
-                    size: 24,
-                    color: cs.onPrimaryContainer,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  'Choose files to share',
-                  style: Theme.of(context).textTheme.titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Select from files or gallery.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: cs.onSurface.withValues(alpha: 0.55),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.tonalIcon(
-                    onPressed: _isPickingFiles ? null : _showPickerOptions,
-                    icon: const Icon(Icons.add_rounded),
-                    label: Text(_files.isEmpty ? 'Add files' : 'Add more'),
-                  ),
-                ),
-              ],
-            ),
-          ),
+        FileBeamSummary(
+          title: 'Send to ${widget.friend.displayName}',
+          detail:
+              '${_files.length} file${_files.length == 1 ? '' : 's'} · ${formatBytes(_totalSize)}',
         ),
         if (_isPickingFiles) ...[
           const SizedBox(height: 12),
@@ -1121,7 +1032,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 12,
-                        color: cs.onSurface.withValues(alpha: 0.55),
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -1163,9 +1074,11 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                   trailing: IconButton(
                     icon: Icon(Icons.close_rounded, size: 18, color: cs.error),
                     tooltip: 'Remove file',
-                    onPressed: _isPickingFiles ? null : () {
-                      setState(() => _files.removeAt(i));
-                    },
+                    onPressed: _isPickingFiles
+                        ? null
+                        : () {
+                            setState(() => _files.removeAt(i));
+                          },
                   ),
                   onTap: () => _previewFile(_files[i]),
                 ),
@@ -1173,25 +1086,6 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
             ),
           ),
           const SizedBox(height: 6),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: Text(
-              '${_files.length} file${_files.length == 1 ? '' : 's'} \u00b7 ${formatBytes(_totalSize)}',
-              style: TextStyle(
-                fontSize: 12,
-                color: cs.onSurface.withValues(alpha: 0.5),
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: _isPickingFiles ? null : _startSession,
-              icon: const Icon(Icons.send_rounded, size: 18),
-              label: Text('Send to ${widget.friend.displayName}'),
-            ),
-          ),
         ],
       ],
     );
@@ -1210,13 +1104,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
             child: CircularProgressIndicator(strokeWidth: 3, color: cs.primary),
           ),
           const SizedBox(height: 18),
-          Text(
-            msg,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.6),
-            ),
-          ),
+          Text(msg, style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant)),
         ],
       ),
     );
@@ -1248,7 +1136,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
             Text(
               'Waiting for ${widget.friend.displayName} to accept the transfer.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+              style: TextStyle(color: cs.onSurfaceVariant),
             ),
             const SizedBox(height: 14),
             Container(
@@ -1268,10 +1156,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                   const SizedBox(width: 8),
                   Text(
                     '${_files.length} file${_files.length == 1 ? '' : 's'} \u00b7 ${formatBytes(_totalSize)}',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: cs.onSurface.withValues(alpha: 0.6),
-                    ),
+                    style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
                   ),
                 ],
               ),
@@ -1318,7 +1203,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
             Text(
               'Ask ${widget.friend.displayName} to confirm this code matches theirs.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+              style: TextStyle(color: cs.onSurfaceVariant),
             ),
             const SizedBox(height: 18),
             _verificationCodePill(context, _verificationCode),
@@ -1341,10 +1226,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
                   _isPreparingTransfer
                       ? 'Preparing files · $_preparationPercent%'
                       : 'Waiting for acceptance\u2026',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: cs.onSurface.withValues(alpha: 0.55),
-                  ),
+                  style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
                 ),
               ],
             ),
@@ -1412,10 +1294,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
         const SizedBox(height: 4),
         Text(
           '${widget.friend.displayName} is verifying the files...',
-          style: TextStyle(
-            fontSize: 13,
-            color: cs.onSurface.withValues(alpha: 0.55),
-          ),
+          style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
         ),
         if (_verificationCode.isNotEmpty) ...[
           const SizedBox(height: 4),
@@ -1542,10 +1421,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           const SizedBox(height: 6),
           Text(
             'All files sent to ${widget.friend.displayName}.',
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
           ),
           const SizedBox(height: 28),
           FilledButton(
@@ -1586,10 +1462,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           const SizedBox(height: 6),
           Text(
             'The connection to ${widget.friend.displayName} dropped.',
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
             textAlign: TextAlign.center,
           ),
           if (p != null) ...[
@@ -1706,10 +1579,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           const SizedBox(height: 6),
           Text(
             _error,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 20),
@@ -1775,10 +1645,7 @@ class _SendToFriendScreenState extends State<SendToFriendScreen> {
           const SizedBox(height: 6),
           Text(
             subtitle,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 28),

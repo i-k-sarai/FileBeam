@@ -24,6 +24,9 @@ import '../signaling.dart';
 import '../peer.dart';
 import '../transfer.dart';
 import '../widgets/log_viewer.dart';
+import '../widgets/apple_back_button.dart';
+import '../widgets/filebeam_design.dart';
+import 'send_to_friend_screen.dart';
 import '../widgets/transfer_progress_panel.dart';
 import 'receiver_screen.dart';
 
@@ -47,6 +50,7 @@ class SenderScreen extends StatefulWidget {
   final Future<void> Function(TransferNotification request) onAllowRequest;
   final Future<void> Function(TransferNotification request) onDenyRequest;
   final Future<void> Function() onRefresh;
+  final List<TransferFile>? _initialFiles;
 
   const SenderScreen({
     super.key,
@@ -54,15 +58,24 @@ class SenderScreen extends StatefulWidget {
     required this.onAllowRequest,
     required this.onDenyRequest,
     required this.onRefresh,
-  });
+  }) : _initialFiles = null;
+
+  SenderScreen._review({
+    required SenderScreen landing,
+    required List<TransferFile> files,
+  }) : incomingRequests = const [],
+       onAllowRequest = landing.onAllowRequest,
+       onDenyRequest = landing.onDenyRequest,
+       onRefresh = landing.onRefresh,
+       _initialFiles = files;
 
   @override
-  State<SenderScreen> createState() => SenderScreenState();
+  State<SenderScreen> createState() => _SenderScreenState();
 }
 
-class SenderScreenState extends State<SenderScreen> {
+class _SenderScreenState extends State<SenderScreen> {
   SenderState _state = SenderState.pickFiles;
-  List<TransferFile> _files = [];
+  late List<TransferFile> _files = List.of(widget._initialFiles ?? []);
   bool _isPickingFiles = false;
   int _pickCompleted = 0;
   int _pickTotal = 0;
@@ -75,21 +88,24 @@ class SenderScreenState extends State<SenderScreen> {
   String _error = '';
   final _log = TransferLog();
 
-  /// Exposed for the parent AppBar to show the log icon.
-  TransferLog get log => _log;
-  bool get isActiveTransfer => _state != SenderState.pickFiles;
+  bool get _isReview => widget._initialFiles != null;
 
-  /// Notifies parent when active-transfer status changes.
-  final activeNotifier = ValueNotifier<bool>(false);
+  String get _title => switch (_state) {
+    SenderState.waiting => 'Share files',
+    SenderState.sending => 'Sending',
+    SenderState.connectionLost || SenderState.error => 'Transfer interrupted',
+    SenderState.done => 'Files sent',
+    _ => 'Send files',
+  };
 
-  @override
-  void setState(VoidCallback fn) {
-    final wasBefore = isActiveTransfer;
-    super.setState(fn);
-    if (isActiveTransfer != wasBefore) {
-      activeNotifier.value = isActiveTransfer;
-    }
-  }
+  bool get _canLeave => switch (_state) {
+    SenderState.pickFiles ||
+    SenderState.done ||
+    SenderState.error ||
+    SenderState.rejected ||
+    SenderState.connectionLost => true,
+    _ => false,
+  };
 
   PeerManager? _peer;
   FileSender? _sender;
@@ -258,12 +274,7 @@ class SenderScreenState extends State<SenderScreen> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _isPickingFiles = false;
-          _pickCurrentName = '';
-        });
-      }
+      _finishPicking();
     }
   }
 
@@ -310,12 +321,27 @@ class SenderScreenState extends State<SenderScreen> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _isPickingFiles = false;
-          _pickCurrentName = '';
-        });
-      }
+      _finishPicking();
+    }
+  }
+
+  void _finishPicking() {
+    if (!mounted) return;
+    final reviewFiles = !_isReview && _files.isNotEmpty ? _files : null;
+    setState(() {
+      _isPickingFiles = false;
+      _pickCurrentName = '';
+      if (reviewFiles != null) _files = [];
+    });
+    if (reviewFiles != null) {
+      unawaited(
+        Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) =>
+                SenderScreen._review(landing: widget, files: reviewFiles),
+          ),
+        ),
+      );
     }
   }
 
@@ -821,30 +847,14 @@ class SenderScreenState extends State<SenderScreen> {
     try {
       if (_sid.isNotEmpty) await deleteSession(_sid);
     } catch (_) {}
-    WakelockPlus.disable();
-    _peerCreated = false;
-    setState(() {
-      _state = SenderState.pickFiles;
-      _files = [];
-      _shareUrl = '';
-      _verificationCode = '';
-      _progress = null;
-      _error = '';
-    });
+    if (mounted) _handleReset();
   }
 
   void _handleReset() {
-    _cleanup();
-    _peerCreated = false;
     WakelockPlus.disable();
-    setState(() {
-      _state = SenderState.pickFiles;
-      _files = [];
-      _shareUrl = '';
-      _verificationCode = '';
-      _progress = null;
-      _error = '';
-    });
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).pop();
+    }
   }
 
   /// Reconnect after connection loss. Keeps the same files, creates a fresh
@@ -920,10 +930,7 @@ class SenderScreenState extends State<SenderScreen> {
                 const SizedBox(height: 4),
                 Text(
                   '${file.type.toUpperCase()} \u00b7 ${formatBytes(file.size)}',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: cs.onSurface.withValues(alpha: 0.55),
-                  ),
+                  style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
                 ),
                 const SizedBox(height: 20),
                 SizedBox(
@@ -985,48 +992,164 @@ class SenderScreenState extends State<SenderScreen> {
     return '${(diff.inDays / 7).floor()}w ago';
   }
 
-  bool get _isActiveState => _state != SenderState.pickFiles;
-
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: SafeArea(
+    if (!_isReview) {
+      return SafeArea(
         child: RefreshIndicator(
           onRefresh: widget.onRefresh,
-          child: _isActiveState
-              ? Center(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 480),
-                      child: _buildBody(),
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            children: [
+              if (widget.incomingRequests.isNotEmpty) ...[
+                _buildIncomingRequests(context),
+                const SizedBox(height: 16),
+              ],
+              _buildFilePicker(),
+              const SizedBox(height: 16),
+              _buildReceiveCard(context),
+              if (widget.incomingRequests.isEmpty) ...[
+                const SizedBox(height: 16),
+                _buildIncomingRequests(context),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    final actions = _flowActions();
+    return PopScope(
+      canPop: _canLeave && !_isPickingFiles,
+      child: Scaffold(
+        appBar: AppBar(
+          automaticallyImplyLeading: false,
+          leading: _canLeave ? const FileBeamBackButton() : null,
+          title: Text(_title),
+          actions: [
+            if (_state != SenderState.pickFiles)
+              ListenableBuilder(
+                listenable: _log,
+                builder: (context, _) => IconButton(
+                  tooltip: 'Transfer log',
+                  icon: Badge(
+                    isLabelVisible: _log.entries.any(
+                      (entry) => entry.level == LogLevel.error,
                     ),
+                    smallSize: 8,
+                    child: const Icon(Icons.terminal_rounded, size: 20),
                   ),
-                )
+                  onPressed: () => showTransferLog(context, _log),
+                ),
+              ),
+          ],
+        ),
+        body: SafeArea(
+          child: actions != null
+              ? FileBeamFlow(content: [_buildBody()], actions: actions)
               : SingleChildScrollView(
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 480),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _buildIncomingRequests(context),
-                        const SizedBox(height: 20),
-                        _buildBody(),
-                        const SizedBox(height: 14),
-                        _buildReceiveCard(context),
-                      ],
-                    ),
-                  ),
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+                  child: _buildBody(),
                 ),
         ),
       ),
     );
   }
 
+  List<Widget>? _flowActions() => switch (_state) {
+    SenderState.pickFiles when _files.isNotEmpty => [
+      FilledButton(
+        onPressed: _isPickingFiles ? null : _startSession,
+        child: const Text('Create share link'),
+      ),
+      if (UserService.isLoggedIn)
+        OutlinedButton(
+          onPressed: _isPickingFiles ? null : _sendSelectedToFriend,
+          child: const Text('Send to a friend'),
+        ),
+    ],
+    SenderState.waiting => [
+      FilledButton(onPressed: _handleShare, child: const Text('Share link')),
+      FilledButton.tonal(
+        style: fileBeamTonalButton(context),
+        onPressed: _handleCopy,
+        child: const Text('Copy link'),
+      ),
+      TextButton(onPressed: _handleCancel, child: const Text('Cancel')),
+    ],
+    SenderState.sending => [
+      FilledButton(
+        onPressed: _handleCancel,
+        child: const Text('Cancel transfer'),
+      ),
+    ],
+    SenderState.connectionLost => [
+      FilledButton(onPressed: _handleReconnect, child: const Text('Try again')),
+      OutlinedButton(
+        onPressed: _handleReset,
+        child: const Text('Back to Transfer'),
+      ),
+      TextButton(
+        onPressed: () => showTransferLog(context, _log),
+        child: const Text('View logs'),
+      ),
+    ],
+    _ => null,
+  };
+
+  Future<void> _sendSelectedToFriend() async {
+    final friends = await UserService.getFriends();
+    if (!mounted) return;
+    final friend = await showModalBottomSheet<UserProfile>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: friends.isEmpty
+            ? const Padding(
+                padding: EdgeInsets.all(24),
+                child: Text('Add a friend to send files directly.'),
+              )
+            : ListView.builder(
+                shrinkWrap: true,
+                itemCount: friends.length,
+                itemBuilder: (_, i) => ListTile(
+                  leading: const Icon(Icons.person_outline),
+                  title: Text(friends[i].displayName),
+                  subtitle: Text('@${friends[i].username}'),
+                  onTap: () => Navigator.pop(sheetContext, friends[i]),
+                ),
+              ),
+      ),
+    );
+    if (!mounted || friend == null) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            SendToFriendScreen(friend: friend, initialFiles: List.of(_files)),
+      ),
+    );
+  }
+
   Widget _buildIncomingRequests(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    if (widget.incomingRequests.isEmpty) {
+      return Card(
+        margin: EdgeInsets.zero,
+        child: ListTile(
+          leading: Icon(Icons.inbox_rounded, color: cs.primary, size: 22),
+          title: const Text(
+            'Incoming requests',
+            style: TextStyle(fontSize: 14),
+          ),
+          subtitle: Text(
+            'New transfer requests will appear here.',
+            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+          ),
+        ),
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1048,52 +1171,9 @@ class SenderScreenState extends State<SenderScreen> {
           ],
         ),
         const SizedBox(height: 10),
-        if (widget.incomingRequests.isEmpty)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(17),
-              child: Row(
-                children: [
-                  Container(
-                    width: 46,
-                    height: 46,
-                    decoration: BoxDecoration(
-                      color: cs.primaryContainer,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Icon(
-                      Icons.inbox_outlined,
-                      color: cs.onPrimaryContainer,
-                    ),
-                  ),
-                  const SizedBox(width: 13),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Nothing waiting for you',
-                          style: TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Incoming requests will appear here.',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: cs.onSurface.withValues(alpha: 0.58),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          )
-        else
-          ...widget.incomingRequests.map(
-            (request) => _incomingRequestCard(context, request),
-          ),
+        ...widget.incomingRequests.map(
+          (request) => _incomingRequestCard(context, request),
+        ),
       ],
     );
   }
@@ -1165,7 +1245,7 @@ class SenderScreenState extends State<SenderScreen> {
                         '$fileCount file${fileCount == 1 ? '' : 's'} ready for review',
                         style: TextStyle(
                           fontSize: 12,
-                          color: cs.onSurface.withValues(alpha: 0.6),
+                          color: cs.onSurfaceVariant,
                         ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -1208,7 +1288,7 @@ class SenderScreenState extends State<SenderScreen> {
                       formatBytes(totalSize),
                       style: TextStyle(
                         fontSize: 12,
-                        color: cs.onSurface.withValues(alpha: 0.58),
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -1240,58 +1320,15 @@ class SenderScreenState extends State<SenderScreen> {
     );
   }
 
-  Widget _buildReceiveCard(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(15),
-        child: Row(
-          children: [
-            Container(
-              width: 46,
-              height: 46,
-              decoration: BoxDecoration(
-                color: cs.secondaryContainer,
-                borderRadius: BorderRadius.circular(15),
-              ),
-              child: Icon(
-                Icons.qr_code_scanner_rounded,
-                color: cs.onSecondaryContainer,
-              ),
-            ),
-            const SizedBox(width: 13),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Receiving a file?',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    'Scan the sender’s QR code',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: cs.onSurface.withValues(alpha: 0.58),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.tonal(
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const ReceiverScreen()),
-              ),
-              child: const Text('Scan'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget _buildReceiveCard(BuildContext context) => FilledButton.tonalIcon(
+    style: fileBeamTonalButton(context),
+    onPressed: () => Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const ReceiverScreen()),
+    ),
+    icon: const Icon(Icons.qr_code_scanner_rounded),
+    label: const Text('Receive files'),
+  );
 
   Widget _buildBody() {
     switch (_state) {
@@ -1327,58 +1364,55 @@ class SenderScreenState extends State<SenderScreen> {
 
     return Column(
       children: [
-        GestureDetector(
-          onTap: _isPickingFiles ? null : _showPickerOptions,
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(20, 22, 20, 18),
-            decoration: BoxDecoration(
-              color: cs.surfaceContainer,
-              border: Border.all(color: cs.outlineVariant),
-              borderRadius: BorderRadius.circular(24),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Container(
-                  width: 54,
-                  height: 54,
-                  decoration: BoxDecoration(
-                    color: cs.primaryContainer,
-                    borderRadius: BorderRadius.circular(18),
+        if (!_isReview || _files.isEmpty)
+          GestureDetector(
+            onTap: _isPickingFiles ? null : _showPickerOptions,
+            child: Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainer,
+                border: Border.all(color: cs.outlineVariant),
+                borderRadius: BorderRadius.circular(26),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: cs.primaryContainer,
+                      borderRadius: BorderRadius.circular(15),
+                    ),
+                    child: Icon(
+                      Icons.drive_folder_upload_outlined,
+                      size: 25,
+                      color: cs.onPrimaryContainer,
+                    ),
                   ),
-                  child: Icon(
-                    Icons.drive_folder_upload_outlined,
-                    size: 27,
-                    color: cs.onPrimaryContainer,
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Send files',
+                    style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
                   ),
-                ),
-                const SizedBox(height: 17),
-                Text(
-                  'Choose files to send',
-                  style: Theme.of(context).textTheme.titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  'Select from files or gallery.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: cs.onSurface.withValues(alpha: 0.58),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Choose files or photos. Share a link or send directly to a friend.',
+                    style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
                   ),
-                ),
-                const SizedBox(height: 16),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _isPickingFiles ? null : _showPickerOptions,
-                    icon: const Icon(Icons.add_rounded),
-                    label: const Text('Add files'),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _isPickingFiles ? null : _showPickerOptions,
+                      icon: const Icon(Icons.add_rounded),
+                      label: const Text('Add files'),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
-        ),
         if (_isPickingFiles) ...[
           const SizedBox(height: 12),
           Card(
@@ -1407,7 +1441,7 @@ class SenderScreenState extends State<SenderScreen> {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 12,
-                        color: cs.onSurface.withValues(alpha: 0.55),
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -1420,13 +1454,14 @@ class SenderScreenState extends State<SenderScreen> {
             ),
           ),
         ],
-        if (_files.isNotEmpty) ...[
+        if (_isReview && _files.isNotEmpty) ...[
           const SizedBox(height: 16),
-          Text(
-            '${_files.length} file${_files.length > 1 ? "s" : ""} selected (${formatBytes(_totalSize)})',
-            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+          FileBeamSummary(
+            title:
+                '${_files.length} file${_files.length == 1 ? '' : 's'} selected',
+            detail: formatBytes(_totalSize),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 12),
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 200),
             child: Card(
@@ -1464,14 +1499,10 @@ class SenderScreenState extends State<SenderScreen> {
               ),
             ),
           ),
-          const SizedBox(height: 16),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: _isPickingFiles ? null : _startSession,
-              icon: const Icon(Icons.link, size: 18),
-              label: const Text('Create Share Link'),
-            ),
+          const SizedBox(height: 12),
+          OutlinedButton(
+            onPressed: _isPickingFiles ? null : _showPickerOptions,
+            child: const Text('Add more files'),
           ),
         ],
       ],
@@ -1493,114 +1524,50 @@ class SenderScreenState extends State<SenderScreen> {
           const SizedBox(height: 16),
           Text(
             message,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.6),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildWaiting() {
-    final cs = Theme.of(context).colorScheme;
-
-    return Column(
-      children: [
-        Text(
-          'Share this link with the recipient:',
-          style: TextStyle(
-            fontSize: 14,
-            color: cs.onSurface.withValues(alpha: 0.6),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Text(
-              _shareUrl,
-              style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
-              textAlign: TextAlign.center,
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            FilledButton.icon(
-              onPressed: _handleShare,
-              icon: const Icon(Icons.share, size: 18),
-              label: const Text('Share'),
-            ),
-            const SizedBox(width: 8),
-            OutlinedButton.icon(
-              onPressed: _handleCopy,
-              icon: const Icon(Icons.copy, size: 18),
-              label: const Text('Copy'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 24),
-        RepaintBoundary(
-          key: _qrKey,
-          child: Card(
-            child: Padding(
-              padding: const EdgeInsets.all(12),
+  Widget _buildWaiting() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: 14,
+    children: [
+      FileBeamSummary(
+        title: 'Scan to connect',
+        centered: true,
+        detail: 'Have the recipient scan this code.',
+        child: Center(
+          child: RepaintBoundary(
+            key: _qrKey,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
               child: QrImageView(
                 data: _shareUrl,
-                size: 180,
+                size: 156,
                 backgroundColor: Colors.white,
               ),
             ),
           ),
         ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: _handleShareQR,
-          icon: const Icon(Icons.image_outlined, size: 18),
-          label: const Text('Share QR'),
-        ),
-        const SizedBox(height: 24),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(
-                color: cs.tertiary,
-                shape: BoxShape.circle,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              'Waiting for recipient to connect...',
-              style: TextStyle(
-                fontSize: 14,
-                color: cs.onSurface.withValues(alpha: 0.5),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Text(
-          '${_files.length} file${_files.length > 1 ? "s" : ""} (${formatBytes(_totalSize)})',
-          style: TextStyle(
-            fontSize: 12,
-            color: cs.onSurface.withValues(alpha: 0.4),
+      ),
+      FileBeamSummary(
+        title: 'Waiting for recipient to connect',
+        detail:
+            '${_files.length} file${_files.length == 1 ? '' : 's'} · ${formatBytes(_totalSize)}',
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: IconButton(
+            tooltip: 'Share QR code',
+            onPressed: _handleShareQR,
+            icon: const Icon(Icons.qr_code_rounded),
           ),
         ),
-        const SizedBox(height: 16),
-        TextButton(
-          onPressed: _handleCancel,
-          child: Text('Cancel', style: TextStyle(color: cs.error)),
-        ),
-      ],
-    );
-  }
+      ),
+    ],
+  );
 
   Widget _buildReady() {
     final cs = Theme.of(context).colorScheme;
@@ -1633,7 +1600,7 @@ class SenderScreenState extends State<SenderScreen> {
             Text(
               'Make sure it matches the receiver’s code before sending.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+              style: TextStyle(color: cs.onSurfaceVariant),
             ),
             const SizedBox(height: 18),
             _verificationCodePill(context, _verificationCode),
@@ -1656,10 +1623,7 @@ class SenderScreenState extends State<SenderScreen> {
                   _isPreparingTransfer
                       ? 'Preparing files · $_preparationPercent%'
                       : 'Waiting for acceptance\u2026',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: cs.onSurface.withValues(alpha: 0.55),
-                  ),
+                  style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
                 ),
               ],
             ),
@@ -1708,10 +1672,7 @@ class SenderScreenState extends State<SenderScreen> {
         const SizedBox(height: 4),
         Text(
           'Waiting for the receiver to verify each file...',
-          style: TextStyle(
-            fontSize: 13,
-            color: cs.onSurface.withValues(alpha: 0.55),
-          ),
+          style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
         ),
         if (_verificationCode.isNotEmpty) ...[
           const SizedBox(height: 4),
@@ -1830,12 +1791,9 @@ class SenderScreenState extends State<SenderScreen> {
           ],
         ),
         const SizedBox(height: 12),
-        TextButton(
-          onPressed: _handleCancel,
-          child: Text(
-            'Cancel transfer',
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
-          ),
+        const FileBeamSummary(
+          title: 'Connection active',
+          detail: 'Keep FileBeam open until the transfer finishes.',
         ),
       ],
     );
@@ -1870,10 +1828,7 @@ class SenderScreenState extends State<SenderScreen> {
           const SizedBox(height: 6),
           Text(
             'All files delivered and verified.',
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
           ),
           const SizedBox(height: 28),
           FilledButton(
@@ -1914,10 +1869,7 @@ class SenderScreenState extends State<SenderScreen> {
           const SizedBox(height: 6),
           Text(
             'The connection dropped during the transfer.',
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
             textAlign: TextAlign.center,
           ),
           if (p != null) ...[
@@ -1991,20 +1943,6 @@ class SenderScreenState extends State<SenderScreen> {
               ),
             );
           }),
-          const SizedBox(height: 20),
-          FilledButton.icon(
-            onPressed: _handleReconnect,
-            icon: const Icon(Icons.refresh_rounded, size: 18),
-            label: const Text('Reconnect'),
-          ),
-          const SizedBox(height: 8),
-          OutlinedButton.icon(
-            onPressed: () => showTransferLog(context, _log),
-            icon: const Icon(Icons.terminal_rounded, size: 16),
-            label: const Text('View Logs'),
-          ),
-          const SizedBox(height: 8),
-          TextButton(onPressed: _handleReset, child: const Text('Start over')),
         ],
       ),
     );
@@ -2035,10 +1973,7 @@ class SenderScreenState extends State<SenderScreen> {
           const SizedBox(height: 6),
           Text(
             _error,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 20),
@@ -2110,10 +2045,7 @@ class SenderScreenState extends State<SenderScreen> {
           const SizedBox(height: 6),
           Text(
             subtitle,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 28),

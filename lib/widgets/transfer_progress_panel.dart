@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../transfer.dart';
+import 'filebeam_design.dart';
 
 class TransferProgressFile {
   final String name;
@@ -48,35 +49,30 @@ class TransferProgressPanel extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                title,
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
+        FileBeamSummary(
+          title: title,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 8,
+            children: [
+              Text(
+                '$pct%',
+                style: Theme.of(context).textTheme.headlineLarge
+                    ?.copyWith(fontWeight: FontWeight.w700),
               ),
-            ),
-            Text(
-              '$pct%',
-              style: TextStyle(
-                color: cs.primary,
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
+              LinearProgressIndicator(
+                value: progress.clamp(0.0, 1.0),
+                minHeight: 7,
+                borderRadius: BorderRadius.circular(6),
+                backgroundColor: cs.tertiaryContainer,
+                color: cs.tertiary,
               ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(6),
-          child: LinearProgressIndicator(value: progress, minHeight: 8),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          '${formatBytes(totalBytesTransferred)} of ${formatBytes(totalBytes)}',
-          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              Text(
+                '${formatBytes(totalBytesTransferred)} of ${formatBytes(totalBytes)}',
+                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
         ),
         const SizedBox(height: 14),
         Card(
@@ -101,19 +97,30 @@ class TransferProgressPanel extends StatelessWidget {
                     ),
                     Text(
                       'File ${currentFileIndex + 1} of ${files.length}',
-                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 10),
-                LinearProgressIndicator(value: filePct, minHeight: 4),
+                LinearProgressIndicator(
+                  value: filePct,
+                  minHeight: 4,
+                  color: cs.tertiary,
+                  backgroundColor: cs.tertiaryContainer,
+                ),
                 const SizedBox(height: 8),
                 Row(
                   children: [
                     Expanded(
                       child: Text(
                         '${formatBytes(currentFileBytes)} of ${formatBytes(currentFileSize)}',
-                        style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
                       ),
                     ),
                     Text(
@@ -127,7 +134,10 @@ class TransferProgressPanel extends StatelessWidget {
                     const SizedBox(width: 10),
                     Text(
                       formatEta(etaSeconds),
-                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                   ],
                 ),

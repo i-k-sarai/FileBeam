@@ -147,6 +147,35 @@ class UserService {
     }
   }
 
+  static Future<void> _sendWebPush({
+    required String recipientUid,
+    required String notificationId,
+  }) async {
+    try {
+      final token = await _auth.currentUser?.getIdToken();
+      if (token == null) return;
+      final response = await http
+          .post(
+            Uri.parse(_pushApiUrl),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode({
+              'channel': 'web',
+              'recipientUid': recipientUid,
+              'notificationId': notificationId,
+            }),
+          )
+          .timeout(const Duration(seconds: 5));
+      if (response.statusCode >= 400) {
+        debugPrint('Web push request failed (${response.statusCode})');
+      }
+    } catch (_) {
+      debugPrint('Web push request failed');
+    }
+  }
+
   // --- Auth State ---
 
   static User? get currentUser => _auth.currentUser;
@@ -465,16 +494,23 @@ class UserService {
     });
 
     // Create notification for target user
-    await _db.collection('notifications').doc(toUid).collection('items').add({
-      'type': 'friend_request',
-      'fromUid': myUid,
-      'fromUsername': myProfile.username,
-      'message': '${myProfile.displayName} sent you a friend request',
-      'read': false,
-      'timestamp': FieldValue.serverTimestamp(),
-    });
+    final notifRef = await _db
+        .collection('notifications')
+        .doc(toUid)
+        .collection('items')
+        .add({
+          'type': 'friend_request',
+          'fromUid': myUid,
+          'fromUsername': myProfile.username,
+          'message': '${myProfile.displayName} sent you a friend request',
+          'read': false,
+          'timestamp': FieldValue.serverTimestamp(),
+        });
 
-    // Send push notification
+    final webPush = _sendWebPush(
+      recipientUid: toUid,
+      notificationId: notifRef.id,
+    );
     final toProfile = await getProfile(toUid);
     final toToken = toProfile?.fcmToken;
     if (toToken != null && toToken.isNotEmpty) {
@@ -485,6 +521,7 @@ class UserService {
         data: {'type': 'friend_request'},
       );
     }
+    await webPush;
   }
 
   static Future<void> acceptFriendRequest(FriendRequest request) async {
@@ -617,7 +654,10 @@ class UserService {
           'timestamp': FieldValue.serverTimestamp(),
         });
 
-    // Send push notification to recipient's device
+    final webPush = _sendWebPush(
+      recipientUid: toUid,
+      notificationId: notifRef.id,
+    );
     final recipientProfile = await getProfile(toUid);
     final recipientToken = recipientProfile?.fcmToken;
     if (recipientToken != null && recipientToken.isNotEmpty) {
@@ -631,6 +671,7 @@ class UserService {
       );
     }
 
+    await webPush;
     return notifRef.id;
   }
 

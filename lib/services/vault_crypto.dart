@@ -13,24 +13,28 @@ class VaultCrypto {
   static const _keyName = 'vault_file_encryption_key';
   static final _algo = AesGcm.with256bits();
 
-  static SecretKey? _cachedKey;
+  static Future<SecretKey>? _keyRequest;
 
-  /// Get or create the vault encryption key from the platform keystore.
+  /// Concurrent writes must use the same persisted key on first use.
   static Future<SecretKey> _getKey() async {
-    if (_cachedKey != null) return _cachedKey!;
+    final request = _keyRequest ??= _loadOrCreateKey();
+    try {
+      return await request;
+    } catch (_) {
+      if (identical(request, _keyRequest)) _keyRequest = null;
+      rethrow;
+    }
+  }
 
+  static Future<SecretKey> _loadOrCreateKey() async {
     final stored = await _storage.read(key: _keyName);
     if (stored != null && stored.isNotEmpty) {
-      final bytes = _hexDecode(stored);
-      _cachedKey = SecretKeyData(bytes);
-      return _cachedKey!;
+      return SecretKeyData(_hexDecode(stored));
     }
 
-    // Generate a new 256-bit key
     final key = await _algo.newSecretKey();
     final keyBytes = await key.extractBytes();
     await _storage.write(key: _keyName, value: _hexEncode(keyBytes));
-    _cachedKey = key;
     return key;
   }
 
@@ -47,7 +51,9 @@ class VaultCrypto {
 
     // Pack: [nonce 12B][ciphertext][mac 16B]
     final out = Uint8List(
-      secretBox.nonce.length + secretBox.cipherText.length + secretBox.mac.bytes.length,
+      secretBox.nonce.length +
+          secretBox.cipherText.length +
+          secretBox.mac.bytes.length,
     );
     var offset = 0;
     out.setAll(offset, secretBox.nonce);

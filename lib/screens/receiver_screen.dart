@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -23,6 +23,8 @@ import '../widgets/log_viewer.dart';
 import '../widgets/apple_back_button.dart';
 import '../widgets/media_viewer.dart';
 import '../widgets/transfer_progress_panel.dart';
+import '../widgets/filebeam_design.dart';
+import 'history_screen.dart';
 
 enum ReceiverState {
   scan,
@@ -576,21 +578,14 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
     return Scaffold(
       appBar: AppBar(
         leading: fileBeamBackButton(context),
-        title: Row(
-          children: [
-            Icon(
-              Icons.bolt_rounded,
-              color: Theme.of(context).colorScheme.primary,
-              size: 25,
-            ),
-            const SizedBox(width: 8),
-            Text(
-              'Receive',
-              style: Theme.of(context).textTheme.titleLarge
-                  ?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.4),
-            ),
-          ],
-        ),
+        title: Text(switch (_state) {
+          ReceiverState.scan => 'Receive files',
+          ReceiverState.confirm => 'Incoming files',
+          ReceiverState.receiving => 'Receiving',
+          ReceiverState.done => 'Files received',
+          ReceiverState.error => 'Transfer interrupted',
+          _ => 'Receive files',
+        }),
         actions: [
           if (_state != ReceiverState.scan &&
               _state != ReceiverState.readyToConnect)
@@ -613,17 +608,114 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
         scrolledUnderElevation: 0,
       ),
       body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 480),
+        child:
+            _buildFlow() ??
+            SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
               child: _buildBody(),
             ),
-          ),
-        ),
       ),
     );
+  }
+
+  Widget? _buildFlow() {
+    final actions = switch (_state) {
+      ReceiverState.scan => <Widget>[
+        FilledButton(
+          onPressed: _pasteShareLink,
+          child: const Text('Paste a share link'),
+        ),
+      ],
+      ReceiverState.confirm => <Widget>[
+        FilledButton(
+          onPressed: _handleAccept,
+          child: const Text('Accept files'),
+        ),
+        OutlinedButton(onPressed: _handleReject, child: const Text('Decline')),
+      ],
+      ReceiverState.receiving => <Widget>[
+        FilledButton(
+          onPressed: _cancelReceiving,
+          child: const Text('Cancel transfer'),
+        ),
+      ],
+      ReceiverState.done => <Widget>[
+        FilledButton(
+          onPressed: () => Navigator.push(
+            context,
+            MaterialPageRoute<void>(
+              builder: (context) => Scaffold(
+                appBar: AppBar(
+                  leading: fileBeamBackButton(context),
+                  title: const Text('History'),
+                ),
+                body: const HistoryScreen(),
+              ),
+            ),
+          ),
+          child: const Text('View in History'),
+        ),
+        OutlinedButton(
+          onPressed: () => Navigator.maybePop(context),
+          child: const Text('Done'),
+        ),
+      ],
+      ReceiverState.error => <Widget>[
+        if (_sid.isNotEmpty && _secret.isNotEmpty)
+          FilledButton(
+            onPressed: _retryReceiving,
+            child: const Text('Try again'),
+          ),
+        OutlinedButton(
+          onPressed: () => Navigator.maybePop(context),
+          child: const Text('Back to Transfer'),
+        ),
+        TextButton(
+          onPressed: () => showTransferLog(context, _log),
+          child: const Text('View logs'),
+        ),
+      ],
+      _ => null,
+    };
+    return actions == null
+        ? null
+        : FileBeamFlow(content: [_buildBody()], actions: actions);
+  }
+
+  Future<void> _pasteShareLink() async {
+    final link = (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim();
+    if (!mounted || _state != ReceiverState.scan) return;
+    if (link != null) _onQRScanned(link);
+    if (_state != ReceiverState.readyToConnect) {
+      setState(() => _state = ReceiverState.scan);
+      AppFeedback.show(
+        context,
+        message: 'Copy a FileBeam share link first.',
+        type: FeedbackType.info,
+      );
+    }
+  }
+
+  Future<void> _cancelReceiving() async {
+    if (_state != ReceiverState.receiving) return;
+    setState(() => _state = ReceiverState.cancelled);
+    final receiver = _receiver;
+    receiver?.cancel();
+    await receiver?.sendCancel();
+    await TransferForegroundService.stop();
+    if (mounted) Navigator.maybePop(context);
+  }
+
+  void _retryReceiving() {
+    _receiver?.cancel();
+    _receiver = null;
+    _peer?.close();
+    _peer = null;
+    setState(() {
+      _progress = null;
+      _error = '';
+      _state = ReceiverState.readyToConnect;
+    });
   }
 
   Widget _buildBody() {
@@ -680,71 +772,68 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
 
   Widget _buildScanner() {
     final cs = Theme.of(context).colorScheme;
-
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 12,
       children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            color: cs.primaryContainer.withValues(alpha: 0.35),
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Row(
-            children: [
-              Icon(Icons.lock_outline, size: 16, color: cs.primary),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Direct end-to-end encrypted transfer',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: cs.onSurface.withValues(alpha: 0.65),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 20),
         Text(
-          'Scan the sender\u2019s QR code',
-          style: TextStyle(
-            fontSize: 14,
-            color: cs.onSurface.withValues(alpha: 0.6),
-          ),
+          'Scan the sender’s QR code',
+          style: TextStyle(color: cs.onSurfaceVariant),
         ),
-        const SizedBox(height: 16),
         ClipRRect(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(24),
           child: SizedBox(
             height: 300,
-            child: MobileScanner(
-              controller: _scannerController,
-              onDetect: (capture) {
-                final barcodes = capture.barcodes;
-                for (final barcode in barcodes) {
-                  if (barcode.rawValue != null) {
-                    _onQRScanned(barcode.rawValue!);
-                    return;
-                  }
-                }
-              },
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                MobileScanner(
+                  controller: _scannerController,
+                  onDetect: (capture) {
+                    if (_state != ReceiverState.scan) return;
+                    for (final barcode in capture.barcodes) {
+                      final value = barcode.rawValue;
+                      if (value != null) {
+                        _onQRScanned(value);
+                        return;
+                      }
+                    }
+                  },
+                ),
+                IgnorePointer(
+                  child: Center(
+                    child: Container(
+                      width: 148,
+                      height: 148,
+                      decoration: BoxDecoration(
+                        border: Border.all(color: cs.primary, width: 2),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
-        const SizedBox(height: 16),
-        OutlinedButton.icon(
-          onPressed: _pickQRFromGallery,
-          icon: const Icon(Icons.photo_library_outlined, size: 18),
-          label: const Text('Pick QR from gallery'),
-        ),
-        const SizedBox(height: 12),
-        Text(
-          'Or open the shared link directly',
-          style: TextStyle(
-            fontSize: 13,
-            color: cs.onSurface.withValues(alpha: 0.4),
+        ValueListenableBuilder<MobileScannerState>(
+          valueListenable: _scannerController,
+          builder: (context, state, _) => OutlinedButton.icon(
+            onPressed: state.torchState == TorchState.unavailable
+                ? null
+                : _scannerController.toggleTorch,
+            icon: Icon(
+              state.torchState == TorchState.on
+                  ? Icons.flash_on
+                  : Icons.flash_off,
+            ),
+            label: const Text('Flashlight'),
           ),
+        ),
+        TextButton.icon(
+          onPressed: _pickQRFromGallery,
+          icon: const Icon(Icons.photo_library_outlined),
+          label: const Text('Pick QR from gallery'),
         ),
       ],
     );
@@ -781,7 +870,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
             Text(
               'Connect to review the files and verify the sender before accepting.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+              style: TextStyle(color: cs.onSurfaceVariant),
             ),
             const SizedBox(height: 20),
             SizedBox(
@@ -803,10 +892,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                 const SizedBox(width: 6),
                 Text(
                   'Direct and end-to-end encrypted',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: cs.onSurface.withValues(alpha: 0.58),
-                  ),
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
               ],
             ),
@@ -831,10 +917,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
           const SizedBox(height: 18),
           Text(
             message,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.6),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
           ),
         ],
       ),
@@ -875,7 +958,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                 Text(
                   'Confirm this code matches the sender\u2019s screen.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+                  style: TextStyle(color: cs.onSurfaceVariant),
                 ),
                 const SizedBox(height: 18),
                 _verificationCodePill(context, _verificationCode),
@@ -900,9 +983,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                     ),
                     Text(
                       formatBytes(_totalSize),
-                      style: TextStyle(
-                        color: cs.onSurface.withValues(alpha: 0.55),
-                      ),
+                      style: TextStyle(color: cs.onSurfaceVariant),
                     ),
                   ],
                 ),
@@ -948,31 +1029,6 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
               ],
             ),
           ),
-        ),
-        const SizedBox(height: 18),
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton(
-                onPressed: _handleReject,
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-                child: const Text('Decline'),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: FilledButton.icon(
-                onPressed: _handleAccept,
-                icon: const Icon(Icons.download_rounded, size: 18),
-                label: const Text('Accept'),
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-              ),
-            ),
-          ],
         ),
       ],
     );
@@ -1173,7 +1229,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
             Text(
               'Your files are saved. Waiting for the sender to confirm.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: cs.onSurface.withValues(alpha: 0.6)),
+              style: TextStyle(color: cs.onSurfaceVariant),
             ),
           ],
         ),
@@ -1188,31 +1244,13 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
       padding: const EdgeInsets.symmetric(vertical: 24),
       child: Column(
         children: [
-          Container(
-            width: 64,
-            height: 64,
-            decoration: BoxDecoration(
-              color: const Color(0xFF34D399).withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(22),
-            ),
-            child: const Icon(
-              Icons.check_rounded,
-              color: Color(0xFF34D399),
-              size: 32,
-            ),
-          ),
-          const SizedBox(height: 18),
-          Text(
-            'Transfer complete',
-            style: Theme.of(context).textTheme.titleLarge
-                ?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            'All files received and verified.',
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
+          FileBeamSummary(
+            title:
+                '${_receivedFiles.length} file${_receivedFiles.length == 1 ? '' : 's'} saved',
+            detail: 'Open a file now or find it in History.',
+            child: const Align(
+              alignment: Alignment.centerLeft,
+              child: Icon(Icons.check_circle_outline, color: Color(0xFFA0DCBA)),
             ),
           ),
           if (_sessionEnded) ...[
@@ -1258,6 +1296,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
                         icon: const Icon(Icons.play_circle_outline_rounded),
                       ),
                     FilledButton.tonal(
+                      style: fileBeamTonalButton(context),
                       onPressed: () => _saveFile(f),
                       child: const Text('Export'),
                     ),
@@ -1271,56 +1310,17 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
     );
   }
 
-  Widget _buildErrorResult() {
-    final cs = Theme.of(context).colorScheme;
-    // Show first line as the main message; full diagnostic is in the logs
-    final shortError = _error.contains('\n')
-        ? _error.split('\n').first
-        : _error;
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 48),
-      child: Column(
-        children: [
-          Container(
-            width: 64,
-            height: 64,
-            decoration: BoxDecoration(
-              color: cs.error.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(22),
-            ),
-            child: Icon(Icons.warning_rounded, color: cs.error, size: 30),
-          ),
-          const SizedBox(height: 18),
-          Text(
-            'Transfer failed',
-            style: Theme.of(context).textTheme.titleLarge
-                ?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            shortError,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: 20),
-          OutlinedButton.icon(
-            onPressed: () => showTransferLog(context, _log),
-            icon: const Icon(Icons.terminal_rounded, size: 16),
-            label: const Text('View Logs'),
-          ),
-          const SizedBox(height: 10),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Go back'),
-          ),
-        ],
+  Widget _buildErrorResult() => FileBeamSummary(
+    title: 'Transfer interrupted',
+    detail: _error.split('\n').first,
+    child: Align(
+      alignment: Alignment.centerLeft,
+      child: Icon(
+        Icons.link_off_rounded,
+        color: Theme.of(context).colorScheme.error,
       ),
-    );
-  }
+    ),
+  );
 
   Widget _buildResult({
     required IconData icon,
@@ -1352,10 +1352,7 @@ class _ReceiverScreenState extends State<ReceiverScreen> {
           const SizedBox(height: 6),
           Text(
             subtitle,
-            style: TextStyle(
-              fontSize: 14,
-              color: cs.onSurface.withValues(alpha: 0.55),
-            ),
+            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 28),

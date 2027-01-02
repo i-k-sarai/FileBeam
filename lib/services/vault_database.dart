@@ -2,7 +2,8 @@ import 'dart:io';
 
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
-import 'package:path_provider/path_provider.dart';
+
+import 'vault_paths.dart';
 
 part 'vault_database.g.dart';
 
@@ -33,6 +34,7 @@ class VaultDatabase extends _$VaultDatabase {
   VaultDatabase._(super.e);
 
   static VaultDatabase? _instance;
+  static Future<void>? _initialization;
 
   /// Singleton accessor. Call [initialize] first.
   static VaultDatabase get instance {
@@ -49,15 +51,19 @@ class VaultDatabase extends _$VaultDatabase {
   /// Open (or create) the vault database.
   static Future<void> initialize() async {
     if (_instance != null) return;
-
-    final dir = await getApplicationDocumentsDirectory();
-    final vaultDir = Directory('${dir.path}/.vault');
-    if (!vaultDir.existsSync()) {
-      vaultDir.createSync(recursive: true);
+    final initialization = _initialization ??= _open();
+    try {
+      await initialization;
+    } finally {
+      if (identical(_initialization, initialization)) _initialization = null;
     }
+  }
 
-    final dbFile = File('${vaultDir.path}/vault.db');
-    _instance = VaultDatabase._(NativeDatabase(dbFile));
+  static Future<void> _open() async {
+    final directory = await VaultPaths.prepareDirectory();
+    _instance = VaultDatabase._(
+      NativeDatabase(File('${directory.path}/vault.db')),
+    );
   }
 
   @override
