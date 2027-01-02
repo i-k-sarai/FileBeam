@@ -2,9 +2,48 @@ import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:p2p_file_transfer/screens/sender_screen.dart';
+import 'package:p2p_file_transfer/services/user_service.dart';
 import 'package:p2p_file_transfer/widgets/filebeam_design.dart';
 
 void main() {
+  for (final hasRequest in [false, true]) {
+    testWidgets('incoming requests appear above Add files ($hasRequest)', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SenderScreen(
+              incomingRequests: [
+                if (hasRequest)
+                  TransferNotification(
+                    id: 'request',
+                    type: 'transfer_request',
+                    fromUid: 'friend',
+                    fromUsername: 'friend',
+                    read: false,
+                    timestamp: DateTime.now(),
+                  ),
+              ],
+              onAllowRequest: (_) async {},
+              onDenyRequest: (_) async {},
+              onRefresh: () async {},
+            ),
+          ),
+        ),
+      );
+
+      final incoming = find.text(
+        hasRequest ? 'Incoming transfers' : 'Incoming requests',
+      );
+      expect(
+        tester.getTopLeft(incoming).dy,
+        lessThan(tester.getTopLeft(find.text('Add files')).dy),
+      );
+    });
+  }
+
   testWidgets('transfer actions remain reachable on a short screen', (
     tester,
   ) async {
