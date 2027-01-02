@@ -11,7 +11,7 @@ PACKAGE = "com.p2ptransfer.p2p_file_transfer"
 def main(apk, expected_version):
     expected_cert = re.sub(r"[:\s]", "", os.environ.get("ANDROID_SIGNING_CERT_SHA256", "")).lower()
     if not re.fullmatch(r"[a-f0-9]{64}", expected_cert):
-        sys.exit("ANDROID_SIGNING_CERT_SHA256 must be the SHA-256 certificate fingerprint of the existing APK")
+        sys.exit("ANDROID_SIGNING_CERT_SHA256 must be the SHA-256 fingerprint of the permanent Android signing certificate.")
 
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
     versions = [path for path in sdk.iterdir()
