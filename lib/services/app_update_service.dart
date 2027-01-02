@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:open_file/open_file.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -28,6 +29,7 @@ class FileBeamRelease {
 
 class AppUpdateService {
   static const _repository = 'i-k-sarai/FileBeam';
+  static const _androidUpdate = MethodChannel('com.filebeam/app_update');
   static const sourceUrl =
       'https://github.com/$_repository/releases/latest/download/FileBeam-AltStore.json';
 
@@ -145,6 +147,18 @@ class AppUpdateService {
       }
       if (received != release.apkSize) {
         throw Exception('The APK download was incomplete. Try again.');
+      }
+      final compatibility = await _androidUpdate.invokeMethod<String>(
+        'verifyUpdate',
+        {'path': file.path, 'build': release.build},
+      );
+      if (compatibility == 'differentSigner') {
+        throw Exception(
+          'This update was signed with a different certificate. Keep FileBeam installed to preserve your History and Vault.',
+        );
+      }
+      if (compatibility != 'compatible') {
+        throw Exception('This APK could not be verified as a FileBeam update.');
       }
       final result = await OpenFile.open(
         file.path,

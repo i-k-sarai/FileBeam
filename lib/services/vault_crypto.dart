@@ -16,8 +16,8 @@ class VaultCrypto {
   static Future<SecretKey>? _keyRequest;
 
   /// Concurrent writes must use the same persisted key on first use.
-  static Future<SecretKey> _getKey() async {
-    final request = _keyRequest ??= _loadOrCreateKey();
+  static Future<SecretKey> _getKey({required bool createIfMissing}) async {
+    final request = _keyRequest ??= _loadKey(createIfMissing);
     try {
       return await request;
     } catch (_) {
@@ -26,11 +26,12 @@ class VaultCrypto {
     }
   }
 
-  static Future<SecretKey> _loadOrCreateKey() async {
+  static Future<SecretKey> _loadKey(bool createIfMissing) async {
     final stored = await _storage.read(key: _keyName);
     if (stored != null && stored.isNotEmpty) {
       return SecretKeyData(_hexDecode(stored));
     }
+    if (!createIfMissing) throw StateError('The existing Vault key is unavailable.');
 
     final key = await _algo.newSecretKey();
     final keyBytes = await key.extractBytes();
@@ -39,8 +40,11 @@ class VaultCrypto {
   }
 
   /// Encrypt raw file bytes. Returns `nonce + ciphertext + tag`.
-  static Future<Uint8List> encrypt(Uint8List plaintext) async {
-    final key = await _getKey();
+  static Future<Uint8List> encrypt(
+    Uint8List plaintext, {
+    bool createIfMissing = true,
+  }) async {
+    final key = await _getKey(createIfMissing: createIfMissing);
     final nonce = _algo.newNonce();
 
     final secretBox = await _algo.encrypt(
@@ -66,7 +70,7 @@ class VaultCrypto {
 
   /// Decrypt a blob previously produced by [encrypt].
   static Future<Uint8List> decrypt(Uint8List encrypted) async {
-    final key = await _getKey();
+    final key = await _getKey(createIfMissing: false);
 
     const nonceLen = 12;
     const macLen = 16;

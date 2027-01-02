@@ -167,33 +167,41 @@ lib/
 
 ## CI/CD
 
-GitHub Actions builds a release APK and iOS archive on every push/merge to `main`. The workflow lives at `.github/workflows/build.yml`.
+GitHub Actions runs analysis and tests on pull requests using generated test Firebase configuration. Pushes to `main` build release candidates as Actions artifacts. To publish, run the Release workflow on `main` with **Publish after verifying a candidate from this commit** selected. Configure required reviewers for the **production** GitHub environment to approve the publish job only after reviewing the APK artifact from that run.
 
-### Required GitHub Secrets
+### Firebase configuration
 
-Before the workflow can run, add these secrets in **Settings > Secrets and variables > Actions**:
+Production build jobs require the existing GitHub Actions secrets `GOOGLE_SERVICES_JSON`, `GOOGLE_SERVICE_INFO_PLIST`, and `FIREBASE_OPTIONS_DART`. Store the Base64 contents of the respective local files as values. iOS CI builds an unsigned IPA for sideloading.
 
-| Secret | How to generate |
-|---|---|
-| `GOOGLE_SERVICES_JSON` | `base64 -i android/app/google-services.json` |
-| `GOOGLE_SERVICE_INFO_PLIST` | `base64 -i ios/Runner/GoogleService-Info.plist` |
-| `FIREBASE_OPTIONS_DART` | `base64 -i lib/firebase_options.dart` |
+### Android signing and existing installs
 
-### Optional: iOS code signing
+Android updates preserve local app data only when the installed package can accept the candidate's signing certificate. FileBeam keeps the application ID `com.p2ptransfer.p2p_file_transfer`. The Android updater checks the downloaded APK's package, version, and signer before opening the installer.
 
-Without signing secrets the workflow produces an unsigned `.xcarchive`. To build a distributable `.ipa`, add these additional secrets:
+The latest verified APKs have different signers:
 
-| Secret | Description |
-|---|---|
-| `IOS_P12_BASE64` | Base64 of your `.p12` distribution certificate |
-| `IOS_P12_PASSWORD` | Password for the `.p12` file |
-| `IOS_PROVISION_PROFILE` | Base64 of your `.mobileprovision` file |
-| `IOS_KEYCHAIN_PASSWORD` | Any random password (used for the temp CI keychain) |
-| `IOS_EXPORT_OPTIONS` | Base64 of your `ExportOptions.plist` |
+| Published APK | SHA-256 certificate fingerprint |
+| --- | --- |
+| `v1.3.0-build.41` | `970c02dcf3b8eefdbb24e05c346862b81548f121e250bc6248c523c47ac00c65` |
+| `v1.2.0-build.39` | `a776166e4f4b5857fcf92a205bce2fb4ac6b269bbf7276ad70f0a3a86dbc1b5f` |
+| `v1.1.0-build.37` | `7ca798ee560d81dab0a0c2f49b11669170bf94d7768cad40b7b3996841df92ba` |
 
-### Build artifacts
+Recover the original private keystore for the installed APK before distributing an update for that signer. Compare the signer with `apksigner verify --print-certs OLD.apk` and configure these values in GitHub Actions:
 
-After a successful run, download the APK or IPA from the workflow's **Artifacts** section on GitHub.
+- **Secrets** `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`.
+- **Variable** `ANDROID_SIGNING_CERT_SHA256` set to the verified **existing** certificate fingerprint.
+
+Local release builds use the corresponding password and alias environment variables plus `ANDROID_KEYSTORE_PATH` pointing to the private keystore. Use the identical original key, keep an encrypted offline copy, and keep it out of Git. The workflow blocks release builds with missing signing configuration or a mismatched APK. Do not set the fingerprint to a new key to make a compatibility check pass.
+
+A single newly generated key cannot update these unrelated signers. If an existing key was lost, keep the old installation and its data intact. Moving users in that group requires a separate, verified data migration. Uninstalling the old app would delete app-private data and can leave Vault ciphertext without its device key.
+
+### Candidate acceptance checks
+
+1. On a test device, install the exact previously published APK for the signing cohort you are testing. Add a History entry and a Vault image and video. Put a file in Recently Deleted.
+2. Install the candidate in place over that build. Confirm the existing Vault password still unlocks the same items, previews work, and History and Recently Deleted retain their contents. Background FileBeam during a Vault video and confirm the Vault locks on returning. Repeat on each signer cohort you intend to support.
+3. Use the candidate Android build to send a new request to an iPhone signed into the receiving account with the FileBeam Home Screen web app's alerts enabled. Leave the web app in the background, open the alert, accept the transfer, and verify the file arrives and appears in History. Also check Android native alerts and the inbox with push disabled.
+4. Approve publishing only after the candidate checks pass. Keep the prior APK available for troubleshooting. Recovery updates must have a higher Android version code and the installed signing identity.
+
+Vault files are device-local. Automatic Android and iOS backups exclude Vault storage because its key is tied to the installation. The Vault supports explicit exports; these give the destination a readable copy.
 
 ## License
 

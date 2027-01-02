@@ -15,6 +15,8 @@ import 'vault_paths.dart';
 class VaultService {
   static final _sha256 = Sha256();
   static final _random = Random.secure();
+  static int _previewGeneration = 0;
+  static final _previewPaths = <String>{};
 
   static VaultDatabase get _db => VaultDatabase.instance;
 
@@ -132,7 +134,13 @@ class VaultService {
       (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
     ).join();
     final encrypted = File('${directory.path}/$storedName.enc');
-    final ciphertext = await VaultCrypto.encrypt(await source.readAsBytes());
+    final hasExistingFiles = await directory
+        .list(followLinks: false)
+        .any((entry) => entry is File && entry.path.endsWith('.enc'));
+    final ciphertext = await VaultCrypto.encrypt(
+      await source.readAsBytes(),
+      createIfMissing: !hasExistingFiles,
+    );
     final added = DateTime.now();
 
     late final int id;
@@ -209,10 +217,11 @@ class VaultService {
       return null;
     }
 
+    final generation = _previewGeneration;
     final plaintext = await VaultCrypto.decrypt(await file.readAsBytes());
     final root = await VaultPaths.temporaryDirectory();
     await root.create(recursive: true);
-    final lease = await root.createTemp('open-');
+    final lease = await root.createTemp(forSharing ? 'share-' : 'open-');
     final name = item.fileName.replaceAll('\\', '/').split('/').last;
     final safeName = name.isEmpty || name == '.' || name == '..'
         ? 'file'
@@ -226,6 +235,11 @@ class VaultService {
     try {
       final copy = await File('${lease.path}/$outputName')
           .writeAsBytes(plaintext);
+      if (!forSharing && generation != _previewGeneration) {
+        await cleanupTempFile(copy.path);
+        return null;
+      }
+      if (!forSharing) _previewPaths.add(copy.path);
       return copy.path;
     } catch (_) {
       await lease.delete(recursive: true);
@@ -237,15 +251,16 @@ class VaultService {
     final file = File(path);
     final lease = file.parent;
     final root = await VaultPaths.temporaryDirectory();
+    final leaseName = lease.uri.pathSegments
+        .where((part) => part.isNotEmpty)
+        .last;
     if (lease.parent.path != root.path ||
-        !lease.uri.pathSegments
-            .where((part) => part.isNotEmpty)
-            .last
-            .startsWith('open-')) {
+        (!leaseName.startsWith('open-') && !leaseName.startsWith('share-'))) {
       return;
     }
 
     if (await lease.exists()) await lease.delete(recursive: true);
+    _previewPaths.remove(path);
     final name = file.uri.pathSegments.last;
     if (Platform.isAndroid && name.startsWith(VaultPaths.exportPrefix)) {
       final cache = await VaultPaths.androidShareCache();
@@ -254,10 +269,24 @@ class VaultService {
     }
   }
 
+  /// Remove readable playback copies on lock. Explicit exports have their own lease.
+  static Future<void> cleanupPreviewsOnLock() async {
+    _previewGeneration++;
+    for (final path in _previewPaths.toList()) {
+      try {
+        await cleanupTempFile(path);
+      } on FileSystemException {
+        // Playback disposal or cold startup can retry cleanup.
+      }
+    }
+  }
+
   /// Clear any decrypted scratch copies left by an earlier process.
   static Future<void> cleanupAllTempFiles() async {
+    _previewGeneration++;
     final directory = await VaultPaths.temporaryDirectory();
     if (await directory.exists()) await directory.delete(recursive: true);
+    _previewPaths.clear();
     if (!Platform.isAndroid) return;
 
     final cache = await VaultPaths.androidShareCache();

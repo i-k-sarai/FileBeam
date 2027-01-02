@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// Private locations shared by Vault, storage scans and temporary-file cleanup.
@@ -52,8 +53,20 @@ class VaultPaths {
         await target.delete();
       }
       await target.parent.create(recursive: true);
-      return legacy.rename(target.path);
+      await legacy.rename(target.path);
+    } else {
+      await target.create(recursive: true);
     }
-    return target.create(recursive: true);
+    if (Platform.isIOS) {
+      try {
+        await const MethodChannel('com.filebeam/vault_backup')
+            .invokeMethod<void>('excludeVaultFromBackup');
+      } on PlatformException {
+        // Retry the backup policy on the next open without locking out files.
+      } on MissingPluginException {
+        // A development runner may not have the native handler installed yet.
+      }
+    }
+    return target;
   }
 }

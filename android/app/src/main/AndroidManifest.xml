@@ -12,6 +12,8 @@
     <application
         android:label="FileBeam"
         android:name="${applicationName}"
+        android:fullBackupContent="@xml/filebeam_backup_rules"
+        android:dataExtractionRules="@xml/filebeam_data_extraction_rules"
         android:icon="@mipmap/ic_launcher">
         <activity
             android:name=".MainActivity"

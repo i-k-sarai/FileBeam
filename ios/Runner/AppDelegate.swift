@@ -15,6 +15,36 @@ import UniformTypeIdentifiers
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "FileBeamVaultBackup") {
+      let channel = FlutterMethodChannel(
+        name: "com.filebeam/vault_backup",
+        binaryMessenger: registrar.messenger()
+      )
+      channel.setMethodCallHandler { call, result in
+        guard call.method == "excludeVaultFromBackup" else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        do {
+          let manager = FileManager.default
+          let directories: [FileManager.SearchPathDirectory] = [.applicationSupportDirectory, .documentDirectory]
+          for directory in directories {
+            for base in manager.urls(for: directory, in: .userDomainMask) {
+              var vault = base.appendingPathComponent(".vault", isDirectory: true)
+              guard manager.fileExists(atPath: vault.path) else { continue }
+              let info = try vault.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+              guard info.isDirectory == true, info.isSymbolicLink != true else { continue }
+              var values = URLResourceValues()
+              values.isExcludedFromBackup = true
+              try vault.setResourceValues(values)
+            }
+          }
+          result(nil)
+        } catch {
+          result(FlutterError(code: "vault_backup_policy", message: "Could not exclude the Vault from backup.", details: nil))
+        }
+      }
+    }
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "FileBeamMediaThumbnail") {
       FileBeamMediaThumbnail.register(with: registrar)
     }
