@@ -129,6 +129,7 @@ jobs:
           fi
           unset ANDROID_KEYSTORE_BASE64
           export ANDROID_KEYSTORE_PATH="$keystore"
+          python3 .github/scripts/verify_android_apk.py --keystore
           flutter build apk --release --build-name="$BUILD_NAME" --build-number="$BUILD_CODE"
           python3 .github/scripts/verify_android_apk.py build/app/outputs/flutter-apk/app-release.apk "$BUILD_CODE"
 

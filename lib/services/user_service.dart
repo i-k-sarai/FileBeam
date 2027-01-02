@@ -461,8 +461,27 @@ class UserService {
 
     final friends = <UserProfile>[];
     for (final doc in snap.docs) {
-      final profile = await getProfile(doc.id);
-      if (profile != null) friends.add(profile);
+      UserProfile? profile;
+      try {
+        profile = await getProfile(doc.id);
+      } on FirebaseException catch (error) {
+        if (error.code != 'permission-denied') rethrow;
+        // The owner's friend entry can still be read on older rulesets.
+      }
+      final saved = UserProfile.fromMap(doc.id, doc.data());
+      friends.add(
+        profile ??
+            UserProfile(
+              uid: saved.uid,
+              username: saved.username,
+              displayName: saved.displayName.isNotEmpty
+                  ? saved.displayName
+                  : saved.username.isNotEmpty
+                  ? saved.username
+                  : 'Friend',
+              createdAt: saved.createdAt,
+            ),
+      );
     }
     return friends;
   }
